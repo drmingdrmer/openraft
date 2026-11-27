@@ -106,7 +106,7 @@ impl RaftLogStorage<UTConfig> for PrefixStore {
 impl StreamState<UTConfig, PrefixStore> {
     /// Exercise the plan and task lifetime with an open transport session.
     async fn next_request_in_session(&mut self) -> Result<Option<AppendEntriesRequest<UTConfig>>, ReplicationClosed> {
-        let (_session_tx, mut session_rx) = UTConfig::<()>::watch_channel(());
+        let (_session_tx, mut session_rx) = UTConfig::<()>::watch_channel(false);
         self.next_request(&mut session_rx, true).await
     }
 }
@@ -514,6 +514,45 @@ fn read_that_outlives_its_plan_is_not_sent() {
     });
 }
 
+/// The async cancellation poll can yield even after the session is retired.
+#[test]
+fn retired_session_reads_nothing_when_cancellation_yields() {
+    use futures_util::FutureExt;
+
+    use crate::async_runtime::WatchReceiver;
+
+    UTConfig::<()>::run(async {
+        UTConfig::<()>::spawn(async {
+            let id = InflightId::new(1);
+            let payload = Payload::LogsSince {
+                prev: Some(log_id(1, 1, 5)),
+            };
+            let (mut state, _replicate_tx, _cancel_tx, _channels) = new_stream(payload.clone(), Some(id), Some(id));
+            let (session_tx, mut session_rx) = UTConfig::<()>::watch_channel(false);
+            session_tx.send(true).unwrap();
+            drop(session_tx);
+
+            tracing::info!(
+                ?id,
+                "--- poll a retired session against an installed payload with no task budget"
+            );
+            {
+                while tokio::task::coop::has_budget_remaining() {
+                    let _ = tokio::task::coop::consume_budget().now_or_never();
+                }
+                assert!(session_rx.changed().now_or_never().is_none());
+
+                let request = state.next_request(&mut session_rx, false).now_or_never();
+                assert!(state.log_reader.reads.is_empty(), "a retired session read the log");
+                assert_eq!(Some(payload), state.payload);
+                assert!(matches!(request, Some(Ok(None))), "expected EOF, got {request:?}");
+            }
+        })
+        .await
+        .unwrap();
+    });
+}
+
 /// Session EOF can interrupt the wait between reading a request and sending it.
 #[test]
 fn session_end_interrupts_backoff() {
@@ -527,7 +566,7 @@ fn session_end_interrupts_backoff() {
             prev: Some(log_id(1, 1, 5)),
         };
         let (mut state, _replicate_tx, _cancel_tx, _channels) = new_stream(payload, Some(id), Some(id));
-        let (session_tx, mut session_rx) = UTConfig::<()>::watch_channel(());
+        let (session_tx, mut session_rx) = UTConfig::<()>::watch_channel(false);
         *state.backoff_consumer.inner.lock().unwrap() = Some(Backoff::new(std::iter::repeat(Duration::from_secs(60))));
 
         tracing::info!("--- end the session while the generated request waits for retry backoff");
@@ -536,7 +575,7 @@ fn session_end_interrupts_backoff() {
             let pending = next.as_mut().now_or_never();
             assert!(pending.is_none(), "the request should wait in backoff");
 
-            drop(session_tx);
+            session_tx.send(true).unwrap();
             let stopped = UTConfig::<()>::timeout(Duration::from_secs(1), next).await;
             assert!(
                 matches!(stopped, Ok(Ok(None))),

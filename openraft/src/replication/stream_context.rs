@@ -19,8 +19,9 @@ where
     C: RaftTypeConfig,
     LS: RaftLogStorage<C>,
 {
-    /// Closed when this stream_append session ends, even if the transport keeps polling.
-    pub(crate) session_rx: WatchReceiverOf<C, ()>,
+    /// This upload's own retirement flag, set when its `stream_append` session ends.
+    /// A replacement session uses a different channel, even if it resumes the same plan.
+    pub(crate) session_rx: WatchReceiverOf<C, bool>,
 
     /// Whether this stream has yielded a request.
     ///

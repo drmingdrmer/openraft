@@ -71,9 +71,15 @@ where
     /// After each call, the payload is advanced or cleared according to its completion rule.
     pub(crate) async fn next_request(
         &mut self,
-        session_rx: &mut WatchReceiverOf<C, ()>,
+        session_rx: &mut WatchReceiverOf<C, bool>,
         apply_backoff: bool,
     ) -> Result<Option<AppendEntriesRequest<C>>, ReplicationClosed> {
+        // The caller holds the state lock. Check ownership before looking at the payload: a read
+        // of the flag cannot yield like `changed()`, even if the watch notification is ready.
+        if *session_rx.borrow_watched() {
+            return Ok(None);
+        }
+
         // An empty range still sends one RPC and is then cleared by `update_sent()`.
         let Some(Some(log_id_range)) = C::cancellable_by(self.get_log_id_range(), session_rx.changed()).await else {
             return Ok(None);

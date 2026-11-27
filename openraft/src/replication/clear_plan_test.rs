@@ -5,6 +5,7 @@
 //! opening its stream.
 
 mod backoff_test;
+mod session_test;
 
 use std::fmt::Debug;
 use std::future::Future;
@@ -156,7 +157,8 @@ enum Session {
 
 struct CapturedSession {
     upload: BoxStream<'static, AppendEntriesRequest<C>>,
-    close_response: OneshotSenderOf<C, ()>,
+    // Drop for EOF, or send one response followed by EOF.
+    close_response: OneshotSenderOf<C, AppendResult<C>>,
 }
 
 /// A transport that polls the request stream on a task of its own, as a gRPC client does, and
@@ -222,7 +224,8 @@ impl RaftNetworkV2<C> for PullingNetwork {
                     return Err(RPCError::Unreachable(Unreachable::from_string("stream open failed")));
                 }
 
-                let response = futures_util::stream::once(closed).filter_map(|_| futures_util::future::ready(None));
+                let response =
+                    futures_util::stream::once(closed).filter_map(|res| futures_util::future::ready(res.ok().map(Ok)));
                 let response: BoxStream<'s, _> = Box::pin(response);
                 Ok(response)
             });

@@ -44,6 +44,7 @@ use crate::RaftTypeConfig;
 use crate::async_runtime::Mutex;
 use crate::async_runtime::Select2;
 use crate::async_runtime::watch::WatchReceiver;
+use crate::async_runtime::watch::WatchSender;
 use crate::base::BoxStream;
 use crate::core::notification::Notification;
 use crate::display_ext::display_instant::DisplayInstantExt;
@@ -268,7 +269,14 @@ where
             self.reconcile_backoff(|| network.backoff().unwrap_or_else(|| config.build_backoff())).await;
 
             self.select_next_payload().await?;
-            self.next_action = self.run_stream_session(&mut network).await?;
+
+            // A fresh channel belongs to this session alone, even when resuming the same plan.
+            let (session_tx, session_rx) = C::watch_channel(false);
+            let result = self.run_stream_session(&mut network, session_rx).await;
+            // Publish retirement before clearing the plan or installing another session's payload.
+            // Do not wait for the state lock: a transport may still be reading or waiting for logs.
+            session_tx.send(true).ok();
+            self.next_action = result?;
         }
     }
 
@@ -394,7 +402,11 @@ where
     ///
     /// Returns the payload left to send: `None` when it completed, or when the session
     /// was interrupted and RaftCore will reschedule. An `Err` is fatal and ends the task.
-    async fn run_stream_session(&mut self, network: &mut N::Network) -> Result<Option<Payload<C>>, ReplicationClosed> {
+    async fn run_stream_session(
+        &mut self,
+        network: &mut N::Network,
+        session_rx: WatchReceiverOf<C, bool>,
+    ) -> Result<Option<Payload<C>>, ReplicationClosed> {
         let payload = {
             let mut stream_state = self.stream_state.lock().await;
 
@@ -419,8 +431,6 @@ where
         let inflight_queue = Arc::new(inflight_queue);
         let fatal_error = Arc::new(C::mutex(None));
 
-        // Dropping the only sender stops this session's request stream on every exit path.
-        let (_session_tx, session_rx) = C::watch_channel(());
         let stream_context = StreamContext {
             session_rx,
             has_yielded_request: false,
