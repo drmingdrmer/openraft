@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::pin::Pin;
 use std::task::Waker;
+
+use openraft_rt::BoxFuture;
 
 use crate::executor::EPOCH_NANOS;
 use crate::executor::MAIN_TASK;
 use crate::executor::TaskId;
-use crate::executor::task_future::TaskFuture;
 
 /// Polls allowed while virtual time stands still before the executor reports a busy loop.
 const MAX_POLLS_PER_INSTANT: u64 = 100_000;
@@ -27,7 +27,7 @@ pub(crate) struct State {
     queued: HashSet<TaskId>,
 
     /// `None` while the task is out of the map being polled.
-    pub(super) tasks: BTreeMap<TaskId, Option<Pin<Box<dyn TaskFuture>>>>,
+    pub(super) tasks: BTreeMap<TaskId, Option<BoxFuture<'static, ()>>>,
 
     pub(super) timers: BTreeMap<(u64, u64), Waker>,
 
