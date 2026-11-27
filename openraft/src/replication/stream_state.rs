@@ -72,6 +72,7 @@ where
     pub(crate) async fn next_request(
         &mut self,
         session_rx: &mut WatchReceiverOf<C, ()>,
+        apply_backoff: bool,
     ) -> Result<Option<AppendEntriesRequest<C>>, ReplicationClosed> {
         // An empty range still sends one RPC and is then cleared by `update_sent()`.
         let Some(Some(log_id_range)) = C::cancellable_by(self.get_log_id_range(), session_rx.changed()).await else {
@@ -135,7 +136,9 @@ where
         tracing::debug!("next_request: AppendEntries: {}", payload);
 
         let wait = async {
-            self.backoff_consumer.backoff_if_enabled().await;
+            if apply_backoff {
+                self.backoff_consumer.backoff_if_enabled().await?;
+            }
             self.replication_context.wait_for_send_period().await
         };
         let Some(ready) = C::cancellable_by(wait, session_rx.changed()).await else {

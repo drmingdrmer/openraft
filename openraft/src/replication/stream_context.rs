@@ -22,6 +22,11 @@ where
     /// Closed when this stream_append session ends, even if the transport keeps polling.
     pub(crate) session_rx: WatchReceiverOf<C, ()>,
 
+    /// Whether this stream has yielded a request.
+    ///
+    /// Backoff for the first request is checked before the stream opens.
+    pub(crate) has_yielded_request: bool,
+
     /// Shared state for generating the next request.
     pub(crate) stream_state: Arc<MutexOf<C, StreamState<C, LS>>>,
 
