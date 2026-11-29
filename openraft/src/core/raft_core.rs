@@ -1277,7 +1277,6 @@ where
             self.new_replication(leader_vote, prog, replicate_tx, backoff_reset_tx);
 
         let progress = replication_progress::ReplicationProgress {
-            local_committed: self.engine.state.local_committed().cloned(),
             remote_matched: prog.progress.matching.clone(),
         };
 

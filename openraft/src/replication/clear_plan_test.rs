@@ -371,7 +371,6 @@ fn spawn_replication_with_config(
         io_submitted_rx: io_rx,
     };
     let progress = ReplicationProgress {
-        local_committed: None,
         remote_matched: Some(log_id(1, 1, 5)),
     };
     let network = PullingNetwork {

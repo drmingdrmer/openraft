@@ -157,10 +157,9 @@ where
         span: tracing::Span,
     ) -> JoinHandleOf<C, Result<(), ReplicationClosed>> {
         tracing::debug!(
-            "spawn replication: session_id={}, target={}, committed={}, matching={}",
+            "spawn replication: session_id={}, target={}, matching={}",
             replication_context.stream_id,
             replication_context.target,
-            progress.local_committed.display(),
             progress.remote_matched.display()
         );
 
@@ -686,10 +685,8 @@ where
             Select2::Second(committed_res) => {
                 committed_res.map_err(|_e| ReplicationClosed::new("committed_rx closed"))?;
 
-                // Committed update: create an empty-range payload to sync commit index.
-                // This read delivers the event, thus it marks the value as seen.
-                let committed = self.event_watcher.committed_rx.borrow_and_update().clone();
-                self.replication_progress.local_committed = committed;
+                // Mark the latest commit as seen; the request generator reads it separately.
+                self.event_watcher.committed_rx.borrow_and_update();
 
                 let m = self.replication_progress.remote_matched.clone();
                 let log_id_range = LogIdRange::new(m.clone(), m);
