@@ -135,7 +135,7 @@ where
         tracing::debug!("next_request: AppendEntries: {}", payload);
 
         let wait = async {
-            self.backoff_if_enabled().await;
+            self.backoff_consumer.backoff_if_enabled().await;
             self.replication_context.wait_for_send_period().await
         };
         let Some(ready) = C::cancellable_by(wait, session_rx.changed()).await else {
@@ -211,11 +211,6 @@ where
                 }
             }
         }
-    }
-
-    /// Waits for the backoff duration if backoff is enabled, or returns immediately.
-    async fn backoff_if_enabled(&mut self) {
-        self.backoff_consumer.backoff_if_enabled(self.replication_context.cancel_rx.changed()).await;
     }
 
     /// Return `true` if this stream still runs RaftCore's current log plan for the target.

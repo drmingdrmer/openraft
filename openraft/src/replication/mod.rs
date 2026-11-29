@@ -164,7 +164,7 @@ where
         );
 
         let backoff_state = BackoffState::new();
-        let backoff_consumer = backoff_state.consumer(backoff_reset_rx);
+        let backoff_consumer = backoff_state.consumer(backoff_reset_rx, replication_context.cancel_rx.clone());
 
         let this = Self {
             replication_context: replication_context.clone(),
