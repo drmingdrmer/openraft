@@ -132,6 +132,7 @@ fn probe_stops_after_storage_limited_prefix() {
                 let (_backoff_reset_tx, backoff_reset_rx) = UTConfig::<()>::watch_channel(());
                 let (_probe_tx, quorum_loss_probe_rx) = UTConfig::<()>::watch_channel(None);
                 let (tx_notify, _rx_notify) = UTConfig::<()>::mpsc(1);
+                let backoff_consumer = BackoffState::new().consumer(backoff_reset_rx, cancel_rx.clone());
 
                 let state = StreamState::<UTConfig, PrefixStore> {
                     replication_context: ReplicationContext {
@@ -161,7 +162,7 @@ fn probe_stops_after_storage_limited_prefix() {
                     },
                     payload: Some(Payload::Probe { log_id_range: range }),
                     inflight_id: Some(inflight_id),
-                    backoff_consumer: BackoffState::new().consumer(backoff_reset_rx),
+                    backoff_consumer,
                     after_leader_check: None,
                 };
                 (state, cancel_tx)
@@ -221,6 +222,7 @@ fn stale_stream_does_not_mix_votes_and_later_commits() {
                 let (tx_notify, _rx_notify) = UTConfig::<()>::mpsc(1);
                 let (paused_tx, paused_rx) = mpsc::channel();
                 let (resume_tx, resume_rx) = mpsc::channel();
+                let backoff_consumer = BackoffState::new().consumer(backoff_reset_rx, cancel_rx.clone());
 
                 let state = StreamState::<UTConfig, PrefixStore> {
                     replication_context: ReplicationContext {
@@ -247,7 +249,7 @@ fn stale_stream_does_not_mix_votes_and_later_commits() {
                     },
                     payload: Some(Payload::Probe { log_id_range: range }),
                     inflight_id: Some(inflight_id),
-                    backoff_consumer: BackoffState::new().consumer(backoff_reset_rx),
+                    backoff_consumer,
                     after_leader_check: Some(Box::new(move || {
                         paused_tx.send(()).unwrap();
                         resume_rx.recv_timeout(PAUSE_TIMEOUT).expect("publisher must release the paused stream");
@@ -337,6 +339,7 @@ fn new_stream(
     let (backoff_reset_tx, backoff_reset_rx) = UTConfig::<()>::watch_channel(());
     let (probe_tx, quorum_loss_probe_rx) = UTConfig::<()>::watch_channel(None);
     let (tx_notify, rx_notify) = UTConfig::<()>::mpsc(1);
+    let backoff_consumer = BackoffState::new().consumer(backoff_reset_rx, cancel_rx.clone());
 
     let state = StreamState::<UTConfig, PrefixStore> {
         replication_context: ReplicationContext {
@@ -363,7 +366,7 @@ fn new_stream(
         },
         payload: Some(payload),
         inflight_id,
-        backoff_consumer: BackoffState::new().consumer(backoff_reset_rx),
+        backoff_consumer,
         after_leader_check: None,
     };
 
