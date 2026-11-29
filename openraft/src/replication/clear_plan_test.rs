@@ -54,7 +54,6 @@ use crate::replication::ReplicationCore;
 use crate::replication::event_watcher::EventWatcher;
 use crate::replication::replicate::Replicate;
 use crate::replication::replication_context::ReplicationContext;
-use crate::replication::replication_progress::ReplicationProgress;
 use crate::storage::IOFlushed;
 use crate::storage::LogState;
 use crate::storage::RaftLogStorage;
@@ -370,9 +369,6 @@ fn spawn_replication_with_config(
         io_accepted_rx: io_rx.clone(),
         io_submitted_rx: io_rx,
     };
-    let progress = ReplicationProgress {
-        remote_matched: Some(log_id(1, 1, 5)),
-    };
     let network = PullingNetwork {
         poll: poll_rx,
         opened: Arc::new(opened_tx),
@@ -388,7 +384,7 @@ fn spawn_replication_with_config(
 
     let join = ReplicationCore::<C, PullingNetwork, GatedLog>::spawn(
         context,
-        progress,
+        Some(log_id(1, 1, 5)),
         network,
         log,
         event_watcher,
