@@ -63,15 +63,34 @@ where C: RaftTypeConfig
 {
     /// Read log entries as a stream, conditional on vote state.
     ///
-    /// Returns log entries within the specified range as a stream, but only if:
-    /// - The current vote belongs to the given `leader`
-    /// - The vote is committed (i.e., [`Self::read_vote`]`.await?.is_committed()`)
+    /// Returns the log entries in `range` as a stream, but only entries that were read from
+    /// storage while the stored vote:
+    /// - belonged to the given `leader`, and
+    /// - was committed (i.e., [`Self::read_vote`]`.await?.is_committed()`).
     ///
-    /// # Important
+    /// # Vote validation
     ///
-    /// The stream must stop yielding entries immediately and return [`LeaderChanged`] error if the
-    /// leader changes during iteration, as log truncation may occur and entries may no longer
-    /// be consecutive.
+    /// The vote is checked around each read of entries from storage. After the vote changes, the
+    /// log may be truncated, so entries read under different votes may not be consecutive; see
+    /// [log-stream](`crate::docs::protocol::replication::log_stream`). An implementation must
+    /// therefore:
+    ///
+    /// - Read the vote before it reads any entry. If no vote is stored, or the vote belongs to
+    ///   another leader or is not committed, yield a single [`LeaderChanged`] error and no entry.
+    /// - Read the vote again after it reads entries and before it yields them. If this vote differs
+    ///   from the first one, yield a [`LeaderChanged`] error instead of these entries. All the
+    ///   entries that one stream yields are thus read under one vote, from one log history.
+    /// - Yield nothing after the first error, whether it is [`LeaderChanged`] or an I/O error.
+    ///
+    /// No vote is read when an entry is yielded, so an entry that was read and checked can still be
+    /// yielded after the vote changes. That entry was read under the vote of `leader`, but `leader`
+    /// may no longer be the current leader. A caller that needs `leader` to be current when it uses
+    /// an entry must check that separately.
+    ///
+    /// An implementation that reads storage lazily, in chunks while the stream is polled, checks
+    /// each chunk this way before it yields the chunk's entries. When the vote changes before a
+    /// later chunk is checked, the entries of the earlier chunks are already yielded, and the
+    /// stream ends with a [`LeaderChanged`] error after them.
     ///
     /// # Arguments
     ///
@@ -82,20 +101,25 @@ where C: RaftTypeConfig
     /// # Returns
     ///
     /// Returns a stream of log entries wrapped in `Result`. If the vote doesn't match the leader,
-    /// isn't committed, or changes during the read, returns a stream yielding a single
-    /// [`LeaderChanged`] error.
+    /// isn't committed, or changes while entries are read, the stream ends with a [`LeaderChanged`]
+    /// error. Only a lazy implementation can yield entries before this error, as described in "Vote
+    /// validation". An I/O error also ends the stream.
     ///
     /// # Default Implementation
     ///
     /// The default implementation is a very simple wrapper of [`Self::try_get_log_entries`], and
     /// application should implement it for better performance.
     ///
-    /// The default impl:
+    /// The default impl, before it returns the stream:
     /// 1. Checks if the stored vote matches the given leader and is committed
     /// 2. If conditions are met, calls [`Self::try_get_log_entries`] to get all entries
     /// 3. Verifies the vote hasn't changed after reading entries
     /// 4. Returns stream with [`LeaderChanged`] error if vote doesn't match or changed, otherwise
     ///    returns entries as stream
+    ///
+    /// Its stream therefore yields either all the entries it read or a single error, never both.
+    /// Polling the stream reads nothing from storage: it yields the entries buffered in step 4 even
+    /// if the vote changes after this method returns.
     #[since(version = "0.10.0")]
     async fn leader_bounded_stream<RB>(
         &mut self,
