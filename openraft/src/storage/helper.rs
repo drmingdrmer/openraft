@@ -322,7 +322,9 @@ where
         let mut log_reader = self.log_store.get_log_reader().await;
 
         while start < end {
-            let chunk_end = std::cmp::min(end, start + chunk_size);
+            // `start + chunk_size` may exceed `u64::MAX` when `end` is near it.
+            let full_chunk_end = start.saturating_add(chunk_size);
+            let chunk_end = std::cmp::min(end, full_chunk_end);
             let entries = log_reader.try_get_log_entries(start..chunk_end).await.sto_read_logs()?;
 
             let first = entries.first().map(|ent| ent.index());
