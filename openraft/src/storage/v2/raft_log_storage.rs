@@ -72,18 +72,31 @@ where C: RaftTypeConfig
     /// may revert to an older state on restart, and the application must handle that carefully.
     ///
     /// When `committed` is not saved, on restart the state machine is recovered only to the last
-    /// snapshot. It catches back up once this node perceives a cluster commit that covers its
-    /// durable log tail and re-applies up to it; until then a read — linearizable or not — may
+    /// snapshot. It catches back up as this node learns the cluster commit and re-applies logs up
+    /// to it. Until then, a read of the local state machine that skips a per-read barrier may
     /// observe a state older than one already observed before the restart.
     ///
-    /// To avoid serving such a reverted read, either:
+    /// An ordinary linearizable read does not regress this way. The leader authorizes each read
+    /// afresh, through [`Raft::ensure_linearizable`] or, for a follower read, a [`Linearizer`] it
+    /// issues, and the read waits until the local state machine applies through its
+    /// `read_log_id`. That log id covers every entry committed before the read was authorized, so
+    /// it covers every entry that a read before the restart could have observed. Relaxed reads
+    /// have their own conditions; see [`docs::protocol::read`].
+    ///
+    /// To avoid serving a reverted read without a per-read barrier, either:
     ///
     /// - save `committed` here (recommended): the recovered `committed` is then the true
     ///   pre-restart value, and the state machine is re-applied up to it on startup; or
-    /// - wait for recovery before serving reads: [`Raft::wait_for_recovery`] blocks until a cluster
-    ///   commit covering the node's durable log tail has been applied. This is sound for the same
-    ///   reason linearizable reads are: the applied log reaches a quorum-confirmed `read_log_id`
-    ///   that covers every durable entry the old state machine could have applied.
+    /// - wait for recovery once before serving such reads: [`Raft::wait_for_recovery`] waits until
+    ///   this node sees a cluster commit that covers its durable log tail, then until the state
+    ///   machine applies through that commit. It recovers no entry beyond the durable log. A
+    ///   follower may apply a committed entry before flushing it locally, and a crash before the
+    ///   flush removes that entry from both its log and its in-memory state. For example, a
+    ///   follower that applied entry 11 with its log flushed only through 10 restarts with a log
+    ///   through 10. A delayed commit report at 10 satisfies the wait, so the method can return
+    ///   without entry 11 applied; the node catches up when the leader sends entry 11 again. A
+    ///   linearizable read issued after the restart waits through the leader's committed log id, at
+    ///   least 11. See the limitation in [`Raft::wait_for_recovery`].
     ///
     /// ```ignore
     /// let raft = Raft::new(id, config, network, log_store, sm).await?;
@@ -96,6 +109,8 @@ where C: RaftTypeConfig
     /// [`docs::protocol::read`]: `crate::docs::protocol::read`
     /// [`docs::protocol::commit`]: `crate::docs::protocol::commit`
     /// [`Raft::wait_for_recovery`]: `crate::Raft::wait_for_recovery`
+    /// [`Raft::ensure_linearizable`]: `crate::Raft::ensure_linearizable`
+    /// [`Linearizer`]: `crate::raft::linearizable_read::Linearizer`
     async fn save_committed(&mut self, _committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
         // By default `committed` log id is not saved
         Ok(())
