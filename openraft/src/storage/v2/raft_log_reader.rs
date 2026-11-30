@@ -287,9 +287,38 @@ where C: RaftTypeConfig
     /// If the specified range is too large, the implementation may return only the first few log
     /// entries to ensure the result is not excessively large.
     ///
-    /// It must not return an empty result if the input range is not empty.
+    /// ### Correctness requirements
+    ///
+    /// The result is what [`Self::try_get_log_entries`]`(start..end)` returns, or a nonempty
+    /// prefix of it: the first entries that the log contains in `[start, end)`, in index order and
+    /// without a hole.
+    ///
+    /// - When the log contains an entry in `[start, end)`, the result must not be empty. It begins
+    ///   with the first such entry, which is the entry at `start` when the log contains it. A limit
+    ///   of the implementation may end the result before `end`, but only after that first entry.
+    ///
+    /// - An entry may be absent only where [`Self::try_get_log_entries`] allows it: at the
+    ///   beginning, entries already removed by [`RaftLogStorage::purge`]; at the end, entries not
+    ///   yet stored by [`RaftLogStorage::append`]. An entry counts as contained once `append()`
+    ///   returns, even before its flush completes: a reader handle that does not see it yet must
+    ///   not omit it.
+    ///
+    /// The result is therefore empty only when the log contains no entry in `[start, end)`:
+    ///
+    /// - The range is empty: `start == end`.
+    /// - The log holds no entry, such as a new store or one whose entries are all purged.
+    /// - Every index of the range is purged.
+    /// - Every index of the range is after the last entry.
+    ///
+    /// Replication reads only entries that the log contains: the leader purges no entry that a
+    /// replication stream may still read, and a stream reads only entries whose `append()` has
+    /// returned. An empty result there violates this contract, and replication makes no progress
+    /// until a later call returns entries.
     ///
     /// The default implementation just returns the full range of log entries.
+    ///
+    /// [`RaftLogStorage::append`]: crate::storage::RaftLogStorage::append
+    /// [`RaftLogStorage::purge`]: crate::storage::RaftLogStorage::purge
     #[since(version = "0.10.0")]
     async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> Result<Vec<C::Entry>, io::Error> {
         self.try_get_log_entries(start..end).await
