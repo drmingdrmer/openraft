@@ -174,8 +174,13 @@ where C: RaftTypeConfig
     ///
     /// # Default Implementation
     ///
-    /// Delegates to [`Self::get_snapshot_builder`] for backward compatibility. New implementations
-    /// should override this method instead of [`Self::get_snapshot_builder`].
+    /// Returns `Some` with the builder from [`Self::get_snapshot_builder`], so it never declines.
+    /// [`Self::get_snapshot_builder`] has no default body: every implementation must provide it,
+    /// whether or not it overrides this method.
+    ///
+    /// To decline non-forced attempts, also override this method: return `None` when `force` is
+    /// `false` and the application is not ready to build, and otherwise return `Some` with the
+    /// builder that [`Self::get_snapshot_builder`] creates.
     ///
     /// [`StorageHelper::get_initial_state()`]: crate::StorageHelper::get_initial_state
     /// [`SnapshotPolicy`]: crate::SnapshotPolicy
@@ -192,7 +197,11 @@ where C: RaftTypeConfig
     ///
     /// Returns a snapshot view of the state machine (subsequent changes won't affect the view).
     ///
-    /// This method will be replaced by [`Self::try_create_snapshot_builder`] in the future.
+    /// This method is deprecated in favor of [`Self::try_create_snapshot_builder`], but every
+    /// implementation must still provide it, because it has no default body. Openraft never calls
+    /// it directly: it calls [`Self::try_create_snapshot_builder`], whose default implementation
+    /// calls this method. A future release will replace this method with
+    /// [`Self::try_create_snapshot_builder`].
     #[since(version = "0.10.0", change = "deprecated, use `try_create_snapshot_builder` instead")]
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder;
 
