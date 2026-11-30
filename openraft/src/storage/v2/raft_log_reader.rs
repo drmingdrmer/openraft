@@ -259,20 +259,32 @@ where C: RaftTypeConfig
         self.try_get_log_entries(start..end).await
     }
 
-    /// Retrieves a list of key log ids that mark the beginning of each Leader.
+    /// Retrieves the last log ID of each leader among the log entries in `range`.
     ///
-    /// This method returns log entries that represent leadership transitions in the log history,
-    /// including
-    /// - The first log entry in the storage (regardless of Leader);
-    /// - The first log entry from each Leader;
-    /// - The last log entry in the storage (regardless of Leader);
+    /// The result holds one log ID for each leader that has entries in `range`: the log ID of
+    /// that leader's last entry in `range`. It is ordered by ascending index. Two log IDs belong
+    /// to the same leader when their committed leader IDs are equal. Hence:
+    ///
+    /// - Each leader appears once, and the last element is `range.end()`.
+    /// - `range.start()` is included only when its leader has no later entry in `range`.
+    /// - No log ID before `range.start()` is included, such as the last purged log ID: Openraft
+    ///   keeps that one separately.
+    ///
+    /// At startup, Openraft gives each index the leader of the first returned log ID at or after
+    /// that index. A result in another format, such as the first log ID of each leader, makes
+    /// Openraft rebuild wrong log IDs, and log matching with other nodes then goes wrong after the
+    /// restart.
     ///
     /// # Example
     ///
     /// Given:
-    /// Log entries: `[(2,2), (2,3), (5,4), (5,5)]` (format: `(term, index)`)
+    /// Log entries: `[(2,2), (2,3), (5,4), (5,5)]` (format: `(term, index)`), with the entries up
+    /// to index 1 purged, and `range` = `(2,2)..=(5,5)`.
     ///
-    /// Returns: `[(2,2), (5,4), (5,5)]`
+    /// Returns: `[(2,3), (5,5)]`
+    ///
+    /// From it, Openraft rebuilds `(2,3)` at index 3 and `(5,4)` at index 4. The first log ID of
+    /// each leader plus the last one, `[(2,2), (5,4), (5,5)]`, would rebuild `(5,3)` at index 3.
     ///
     /// # Usage
     ///
@@ -286,16 +298,23 @@ where C: RaftTypeConfig
     /// - Time complexity: `O(k * log(n))` where:
     ///   - `k` = average number of unique Leaders
     ///   - `n` = average number of logs per Leader
+    /// - Up to 0.10.2, this documentation asked for the first log ID of each leader and the last
+    ///   one. An override written to that format must return the last log ID of each leader
+    ///   instead; see the [upgrade guide](crate::docs::upgrade_guide::upgrade_09_10#log-store).
+    ///   [`Suite::get_initial_state_log_ids()`] checks an override through startup.
     ///
     /// # Arguments
     ///
-    /// - `range`: range of the log id to return, inclusive. Such as `(1, 10)..=(2, 20)`.
+    /// - `range`: the log IDs of the first and the last entry to cover, inclusive. At startup,
+    ///   Openraft passes the first and the last entry in storage, such as `(2,2)..=(5,5)`, and does
+    ///   not call this method when storage holds no entry.
     ///
     /// # Returns
     ///
-    /// Returns a vector of log entries marking leadership transitions and boundaries.
+    /// Returns the last log ID of each leader in `range`, ordered by index.
     ///
     /// [`RaftLogStorage`]: crate::storage::RaftLogStorage
+    /// [`Suite::get_initial_state_log_ids()`]: crate::testing::log::Suite::get_initial_state_log_ids
     #[since(version = "0.10.0")]
     async fn get_key_log_ids(&mut self, range: RangeInclusive<LogIdOf<C>>) -> Result<Vec<LogIdOf<C>>, io::Error> {
         LogIdList::<CommittedLeaderIdOf<C>>::get_key_log_ids(range, self)
