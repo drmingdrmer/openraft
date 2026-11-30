@@ -64,17 +64,56 @@ where C: RaftTypeConfig
 
     /// Saves the last committed log id to storage.
     ///
+    /// Openraft calls this method with the log id it is about to apply through, and submits the
+    /// entries up to it to the state machine only after this method returns. On startup,
+    /// [`StorageHelper::get_initial_state`] installs the last persistent snapshot when it is ahead
+    /// of the state machine, then re-applies logs from the state machine's applied log id through
+    /// the log id that [`Self::read_committed`] returns.
+    ///
     /// # Optional feature
     ///
-    /// If the state machine flushes state to disk before
-    /// returning from `apply()`, then the application does not need to implement this method.
-    /// Otherwise, this method is optional (but not recommended): without it the state machine
-    /// may revert to an older state on restart, and the application must handle that carefully.
+    /// The default implementation saves nothing. A persistent state machine that durably stores
+    /// each entry's effects and applied log id before sending that entry's response, as
+    /// [`RaftStateMachine::apply`] requires, does not need this method. A state machine that
+    /// sends responses first and flushes only before `apply()` returns does not qualify: a crash
+    /// between the two loses entries that were already acknowledged. Any other state machine
+    /// should implement this method; without it, the state machine may revert to an older state
+    /// on restart, as described below.
+    ///
+    /// # Durability
+    ///
+    /// How far startup re-applies depends on what this method made durable before a crash:
+    ///
+    /// - Durable marker: before returning, the store makes `committed` durable, together with the
+    ///   log entries that startup re-applies to reach it. Startup then recovers every entry that
+    ///   the state machine applied before the crash. An application that relies on this marker, and
+    ///   on no other durability gate, to recover every acknowledged entry needs this mode. Openraft
+    ///   may call this method before the [`append`](Self::append) callback reports those entries
+    ///   flushed, but always after passing them to `append`. A store that persists its writes in
+    ///   submission order, such as a single write-ahead log, therefore meets this by flushing
+    ///   through the marker.
+    /// - Best-effort marker: the store buffers `committed` and returns before it is durable,
+    ///   leaving a later write to persist it. A crash before that write recovers an older marker,
+    ///   and startup re-applies only through it.
+    ///
+    /// For example, a transient state machine has a persistent snapshot and a durable marker
+    /// through index 10, and logs through 11 on disk. `save_committed(11)` returns, entry 11 is
+    /// applied, and the process crashes. With a durable marker, startup reads 11 and re-applies
+    /// through 11. With a best-effort marker that had not reached disk, startup reads 10 and
+    /// re-applies through 10; entry 11 is applied again only after this node learns the cluster
+    /// commit.
+    ///
+    /// In either mode, the marker must not become durable before the log entries it covers.
+    /// Otherwise a crash can leave the marker ahead of the durable log, and startup fails when it
+    /// cannot read an entry that it needs to re-apply.
+    ///
+    /// # Reads after a restart
     ///
     /// When `committed` is not saved, on restart the state machine is recovered only to the last
-    /// snapshot. It catches back up as this node learns the cluster commit and re-applies logs up
-    /// to it. Until then, a read of the local state machine that skips a per-read barrier may
-    /// observe a state older than one already observed before the restart.
+    /// snapshot; with a best-effort marker, only to the marker that reached disk. It catches back
+    /// up as this node learns the cluster commit and re-applies logs up to it. Until then, a read
+    /// of the local state machine that skips a per-read barrier may observe a state older than
+    /// one already observed before the restart.
     ///
     /// An ordinary linearizable read does not regress this way. The leader authorizes each read
     /// afresh, through [`Raft::ensure_linearizable`] or, for a follower read, a [`Linearizer`] it
@@ -85,8 +124,8 @@ where C: RaftTypeConfig
     ///
     /// To avoid serving a reverted read without a per-read barrier, either:
     ///
-    /// - save `committed` here (recommended): the recovered `committed` is then the true
-    ///   pre-restart value, and the state machine is re-applied up to it on startup; or
+    /// - save a durable marker here (recommended): startup then recovers every entry that was
+    ///   applied before the restart; or
     /// - wait for recovery once before serving such reads: [`Raft::wait_for_recovery`] waits until
     ///   this node sees a cluster commit that covers its durable log tail, then until the state
     ///   machine applies through that commit. It recovers no entry beyond the durable log. A
@@ -111,12 +150,25 @@ where C: RaftTypeConfig
     /// [`Raft::wait_for_recovery`]: `crate::Raft::wait_for_recovery`
     /// [`Raft::ensure_linearizable`]: `crate::Raft::ensure_linearizable`
     /// [`Linearizer`]: `crate::raft::linearizable_read::Linearizer`
+    /// [`StorageHelper::get_initial_state`]: `crate::storage::StorageHelper::get_initial_state`
+    /// [`RaftStateMachine::apply`]: `crate::storage::RaftStateMachine::apply`
     async fn save_committed(&mut self, _committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
         // By default `committed` log id is not saved
         Ok(())
     }
 
-    /// Return the last saved committed log id by [`Self::save_committed`].
+    /// Returns the last committed log id saved by [`Self::save_committed`].
+    ///
+    /// On startup, [`StorageHelper::get_initial_state`] reads it and re-applies logs through it,
+    /// so it bounds startup replay. After a restart, the store returns the last marker it made
+    /// durable. For a best-effort store this can be older than the last one saved before a crash;
+    /// startup then re-applies fewer entries, and the node catches up as it learns the cluster
+    /// commit. See [`Self::save_committed`].
+    ///
+    /// The default implementation returns `None`, so startup re-applies no log beyond the state
+    /// machine's recovered position.
+    ///
+    /// [`StorageHelper::get_initial_state`]: `crate::storage::StorageHelper::get_initial_state`
     async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, io::Error> {
         // By default `committed` log id is not saved and this method just returns None.
         Ok(None)
