@@ -17,7 +17,12 @@ pub type LogFlushed<C> = IOFlushed<C>;
 
 /// A callback for completion of io operation to [`RaftLogStorage`].
 ///
+/// [`RaftLogStorage::append`] receives one with the entries to append. The storage reports the
+/// result through [`io_completed`](Self::io_completed): `Ok(())` once the entries are persisted on
+/// disk, or `Err` if appending or persisting them fails.
+///
 /// [`RaftLogStorage`]: `crate::storage::RaftLogStorage`
+/// [`RaftLogStorage::append`]: `crate::storage::RaftLogStorage::append`
 pub enum IOFlushed<C>
 where C: RaftTypeConfig
 {
@@ -68,7 +73,7 @@ where C: RaftTypeConfig
         Self::Notify(IOFlushedNotify { io_id, tx })
     }
 
-    /// Report log io completion event (deprecated).
+    /// Report log io completion event (deprecated); see [`io_completed`](Self::io_completed).
     #[deprecated(since = "0.10.0", note = "Use `io_completed` instead")]
     pub fn log_io_completed(self, result: Result<(), io::Error>) {
         self.io_completed(result)
@@ -76,7 +81,15 @@ where C: RaftTypeConfig
 
     /// Report log io completion event.
     ///
-    /// It will be called when the log is successfully appended to the storage or an error occurs.
+    /// Call it with `Ok(())` only after the entries passed to [`RaftLogStorage::append`] are
+    /// persisted on disk. Entries that are only readable, such as entries kept in memory while a
+    /// background task writes them, are not persisted yet. Call it with `Err` if appending or
+    /// persisting the entries fails.
+    ///
+    /// It may be called before or after `append` returns; see [`RaftLogStorage::append`] for the
+    /// full contract.
+    ///
+    /// [`RaftLogStorage::append`]: `crate::storage::RaftLogStorage::append`
     pub fn io_completed(self, result: Result<(), io::Error>) {
         match self {
             Self::Noop => {}
