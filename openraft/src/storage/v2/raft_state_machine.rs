@@ -137,25 +137,51 @@ where C: RaftTypeConfig
 
     /// Try to create a snapshot builder for the state machine.
     ///
-    /// Returns a snapshot view of the state machine, or `None` to defer snapshot creation.
+    /// Returns a snapshot view of the state machine, or `None` to decline this snapshot attempt.
     ///
-    /// This allows applications to optimize snapshot timing based on system load, I/O conditions,
-    /// or other operational constraints. For example, deferring snapshots during high write load
-    /// or waiting for quieter periods.
+    /// Declining lets an application avoid building a snapshot during high write load, heavy I/O,
+    /// or other operational constraints. Openraft schedules no retry for a declined attempt: no
+    /// timer runs, and a quieter period alone does not make Openraft call this method again. See
+    /// "Retry after declining" below.
     ///
     /// # Arguments
     ///
-    /// - `force`: Controls whether snapshot creation can be deferred:
-    ///   - `true`: Implementation **must** return `Some(builder)`. OpenRaft uses this when a
-    ///     snapshot is required for replication (e.g., logs have been purged and a follower needs
-    ///     to catch up via snapshot).
-    ///   - `false`: Implementation **may** return `None` to defer snapshot creation. OpenRaft uses
-    ///     this for policy-based snapshots triggered by `SnapshotPolicy`.
+    /// - `force`: Controls whether the attempt can be declined:
+    ///   - `true`: Implementation **must** return `Some(builder)`. Openraft passes `true` only at
+    ///     startup, from [`StorageHelper::get_initial_state()`], when the current snapshot does not
+    ///     cover the purged logs, such as when the snapshot was never persisted. A follower that
+    ///     needs purged logs does not force a build: replication sends it the snapshot that
+    ///     [`Self::get_current_snapshot`] returns.
+    ///   - `false`: Implementation **may** return `None`. Openraft passes `false` for an attempt
+    ///     that [`SnapshotPolicy`] starts and for one that [`Trigger::snapshot()`] requests.
+    ///
+    /// # Retry after declining
+    ///
+    /// [`SnapshotPolicy::LogsSinceLast(n)`] starts the next attempt once the committed log grows
+    /// `n` entries past the later of the current snapshot and the last attempt the policy
+    /// started, whether that attempt built a snapshot or returned `None`. For example, with
+    /// `LogsSinceLast(5)` and no snapshot, the policy starts an attempt when index 4 is
+    /// committed. If this method returns `None` there, the next policy attempt waits until index
+    /// 9 is committed, however soon the application becomes ready to build. Openraft keeps the
+    /// last attempt in memory only, so after a restart the count starts from the current
+    /// snapshot.
+    ///
+    /// To build earlier, call [`Trigger::snapshot()`] once the application is ready. It only
+    /// queues a request, and its `Ok(())` does not mean that a snapshot was built. If a build is
+    /// outstanding when Openraft handles the request, no second build starts. Otherwise Openraft
+    /// calls this method with `force = false`, which may decline again. To learn that a snapshot
+    /// was built, watch [`RaftMetrics::snapshot`] for the needed log id or a later one.
     ///
     /// # Default Implementation
     ///
     /// Delegates to [`Self::get_snapshot_builder`] for backward compatibility. New implementations
     /// should override this method instead of [`Self::get_snapshot_builder`].
+    ///
+    /// [`StorageHelper::get_initial_state()`]: crate::StorageHelper::get_initial_state
+    /// [`SnapshotPolicy`]: crate::SnapshotPolicy
+    /// [`SnapshotPolicy::LogsSinceLast(n)`]: crate::SnapshotPolicy::LogsSinceLast
+    /// [`Trigger::snapshot()`]: crate::raft::trigger::Trigger::snapshot
+    /// [`RaftMetrics::snapshot`]: crate::RaftMetrics::snapshot
     #[since(version = "0.10.0")]
     async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
         let _ = force;
