@@ -166,14 +166,26 @@ where C: RaftTypeConfig
     ///
     /// # Use by the state-machine worker
     ///
-    /// The state-machine worker reads every apply batch through this method and collects the
-    /// whole stream into memory before it passes the batch to [`RaftStateMachine::apply()`]. It
-    /// reads the next batch while the state machine applies the current one, so a call may run
-    /// concurrently with `apply()`. Entries committed during that `apply()` are read with one more
-    /// call, of entries just appended, and join the next batch. Streaming entries lazily therefore
-    /// saves neither memory nor latency on this path. Optimize the fixed cost of a call instead,
-    /// such as a seek or a round trip: the worker pays it once or twice per batch, however many
-    /// entries the batch has.
+    /// The state-machine worker reads committed entries through this method and collects the
+    /// whole stream into memory before it passes the entries to [`RaftStateMachine::apply()`].
+    /// It makes one call at a time. Each call reads one or more whole commit advances: the
+    /// contiguous ones queued when the read starts. The worker reads while the state machine
+    /// applies earlier entries, so a call may run concurrently with `apply()`. A fixed entry
+    /// budget bounds how far reads run ahead of application: a commit advance waits to be read
+    /// until the entries queued before it, and not yet being applied, leave room for it.
+    ///
+    /// When `apply()` returns, the worker merges the read results that are already waiting, as
+    /// long as each continues the range of the one before, and passes them to one `apply()` call.
+    /// That call can therefore cover the entries of several calls to this method. How many calls
+    /// feed one `apply()` call depends on how commit advances arrive, whether each read finishes
+    /// before the next advance arrives, and the entry budget. For example, while one `apply()`
+    /// call runs, three commit advances that each arrive after the previous read finished are
+    /// read with three calls, then applied with one.
+    ///
+    /// Because the worker collects the stream before applying it, streaming entries lazily saves
+    /// neither memory nor latency on this path. Optimize the fixed cost of a call instead, such as
+    /// a seek or a round trip: the worker can pay it once per commit advance, however many entries
+    /// the advance has.
     ///
     /// # Default Implementation
     ///
