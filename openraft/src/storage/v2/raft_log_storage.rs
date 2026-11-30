@@ -209,8 +209,31 @@ where C: RaftTypeConfig
 
     /// Purge logs up to `log_id`, inclusive
     ///
+    /// `log_id` becomes the store's purge boundary: the store deletes every entry at or before
+    /// `log_id.index()`, and [`get_log_state`](Self::get_log_state) returns `log_id` as
+    /// `last_purged_log_id`. Record `log_id` itself, not the log id of the last entry deleted,
+    /// because `log_id` may lie beyond the last stored entry, or the store may hold no entry at
+    /// all. Openraft passes such a log id in two cases:
+    ///
+    /// - A follower that installs a snapshot ending past its last log entry purges up to the
+    ///   snapshot's last log id.
+    /// - On startup, [`StorageHelper::get_initial_state`] purges up to the state machine's applied
+    ///   log id when it is ahead of the last log entry.
+    ///
+    /// When no entry follows the boundary, `get_log_state` also returns `log_id` as
+    /// `last_log_id`. For example, a store holds entries through term 1, index 10, and Openraft
+    /// purges up to term 1, index 20. The store then holds no entry, and `get_log_state` returns
+    /// the log id of term 1, index 20 as both `last_purged_log_id` and `last_log_id`. The next
+    /// [`append`](Self::append) starts at index 21.
+    ///
+    /// The store may delete the entries in the background, after this method returns. An entry
+    /// left at or before the boundary, because the deletion has not finished or a restart
+    /// interrupted it, counts as purged: `get_log_state` must not return it as `last_log_id`.
+    ///
     /// ### To ensure correctness:
     ///
     /// - It must not leave a **hole** in logs.
+    ///
+    /// [`StorageHelper::get_initial_state`]: `crate::storage::StorageHelper::get_initial_state`
     async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error>;
 }
