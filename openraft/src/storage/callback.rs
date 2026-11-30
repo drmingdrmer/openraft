@@ -187,6 +187,8 @@ where C: RaftTypeConfig
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ErrorSubject;
+    use crate::ErrorVerb;
     use crate::Vote;
     use crate::async_runtime::watch::WatchReceiver;
     use crate::engine::testing::UTConfig;
@@ -264,19 +266,65 @@ mod tests {
 
     /// A storage error must override a newer successful completion, so that a failed node
     /// never reports progress.
+    ///
+    /// `RaftLogStorage::append()` may report completions out of order, so an older append can
+    /// fail after a newer one has reported success. The first error then stays, whatever
+    /// completes later.
     #[test]
     fn test_io_flushed_notify_keeps_the_error() {
         UTConfig::<()>::run(async {
-            let term1 = IOId::<UTConfig>::new_log_io(Vote::new_committed(1, 1).to_committed(), Some(log_id(1, 1, 1)));
-            let term2 = IOId::<UTConfig>::new_log_io(Vote::new_committed(2, 1).to_committed(), Some(log_id(2, 1, 2)));
+            let initial = IOId::<UTConfig>::new_log_io(Vote::new_committed(1, 1).to_committed(), None);
+            let older = IOId::<UTConfig>::new_log_io(Vote::new_committed(1, 1).to_committed(), Some(log_id(1, 1, 1)));
+            let newer = IOId::<UTConfig>::new_log_io(Vote::new_committed(2, 1).to_committed(), Some(log_id(2, 1, 2)));
+            let later_ok =
+                IOId::<UTConfig>::new_log_io(Vote::new_committed(3, 1).to_committed(), Some(log_id(3, 1, 3)));
+            let later_err =
+                IOId::<UTConfig>::new_log_io(Vote::new_committed(3, 1).to_committed(), Some(log_id(3, 1, 4)));
 
-            let (tx, rx) = UTConfig::<()>::watch_channel(Ok(term1.clone()));
+            let (tx, rx) = UTConfig::<()>::watch_channel(Ok(initial));
 
-            IOFlushed::new(term1, tx.clone()).io_completed(Err(io::Error::other("test error")));
-            assert!(rx.borrow_watched().is_err());
+            tracing::info!(%newer, "the newer append completes first and publishes its IO id");
+            {
+                IOFlushed::new(newer.clone(), tx.clone()).io_completed(Ok(()));
+                assert_eq!(Ok(newer.clone()), *rx.borrow_watched());
+            }
 
-            IOFlushed::new(term2, tx).io_completed(Ok(()));
-            assert!(rx.borrow_watched().is_err());
+            tracing::info!(%older, current = %newer, "the older append fails after the newer success");
+            let first_error = {
+                IOFlushed::new(older, tx.clone()).io_completed(Err(io::Error::other("older append failed")));
+
+                let observed = rx.borrow_watched().clone();
+                let err = observed.expect_err("the older failure must replace the newer success");
+
+                let msg = err.to_string();
+                let want_prefix = format!(
+                    "when {:?} {:?}: ",
+                    ErrorVerb::Write,
+                    ErrorSubject::<UTConfig>::Log(log_id(1, 1, 1))
+                );
+                assert!(
+                    msg.starts_with(&want_prefix),
+                    "the error must name the write of the older log id: {msg}"
+                );
+                assert!(
+                    msg.ends_with("older append failed"),
+                    "the error must keep the I/O error message: {msg}"
+                );
+
+                err
+            };
+
+            tracing::info!(%later_ok, "a later success must not clear the first error");
+            {
+                IOFlushed::new(later_ok, tx.clone()).io_completed(Ok(()));
+                assert_eq!(Err(first_error.clone()), *rx.borrow_watched());
+            }
+
+            tracing::info!(%later_err, "a later, different failure must not replace the first error");
+            {
+                IOFlushed::new(later_err, tx).io_completed(Err(io::Error::other("later append failed")));
+                assert_eq!(Err(first_error), *rx.borrow_watched());
+            }
         });
     }
 
