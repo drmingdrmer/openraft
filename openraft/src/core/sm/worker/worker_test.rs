@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::ops::Bound;
 use std::ops::RangeBounds;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -238,6 +239,25 @@ async fn wait_event(events: &Events, event: &str) {
         UTConfig::<()>::sleep(Duration::from_millis(1)).await;
     }
     panic!("timed out waiting for {event:?}, got: {:?}", events.lock().unwrap());
+}
+
+/// Poll a worker that this task drives itself until `events` contains `event`.
+///
+/// Each poll must return `Pending`. When this returns, the poll that recorded `event` has
+/// finished, so the worker has already run on to its next await point after the event. Sleeping
+/// between polls lets the runtime restore the cooperative budget that channel operations consume.
+async fn drive_until<W>(worker: &mut Pin<Box<W>>, events: &Events, event: &str)
+where W: Future<Output = Result<(), StorageError<UTConfig>>> {
+    for _ in 0..5_000 {
+        let polled = futures_util::poll!(worker.as_mut());
+        let pending = polled.is_pending();
+        assert!(pending, "the worker runs until its commands end: {polled:?}");
+        if events.lock().unwrap().iter().any(|e| e == event) {
+            return;
+        }
+        UTConfig::<()>::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("timed out driving to {event:?}, got: {:?}", events.lock().unwrap());
 }
 
 /// Contiguous queued `Apply` commands run as one `apply()` call, and merging stops at the first
@@ -587,8 +607,11 @@ async fn next_read_error_follows_apply_success_async() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A full notification channel still lets the concurrent read start, then both bounded queues
-/// drain in command order.
+/// While the applier waits for notification capacity, the reader still finishes a held read,
+/// forwards it, and starts the next one; then both bounded queues drain in command order.
+///
+/// The test polls the worker future itself until the notification send is pending, so the
+/// held read is released only after the applier is blocked on that send.
 #[test]
 fn full_notification_channel_keeps_read_progress() -> anyhow::Result<()> {
     UTConfig::<()>::run(full_notification_channel_keeps_read_progress_async())
@@ -600,8 +623,9 @@ async fn full_notification_channel_keeps_read_progress_async() -> anyhow::Result
     let gates = sm.gates.clone();
     let (cmd_tx, cmd_rx) = UTConfig::<()>::mpsc(1);
     let (resp_tx, mut resp_rx) = UTConfig::<()>::mpsc(1);
-    let read_2 = gates.gate("read", 2);
     let apply_1 = gates.gate("apply", 1);
+    let read_2 = gates.gate("read", 2);
+    let read_3 = gates.gate("read", 3);
 
     tracing::info!("--- fill the only notification slot before starting the worker");
     {
@@ -615,65 +639,116 @@ async fn full_notification_channel_keeps_read_progress_async() -> anyhow::Result
         let sent = resp_tx.send(notification).await;
         assert!(sent.is_ok(), "the notification slot is empty");
     }
-    let _handle = spawn_worker(sm, cmd_tx.clone(), cmd_rx, resp_tx);
+    let mut worker = {
+        let log_reader = BlankLogReader {
+            events: events.clone(),
+            gates: gates.clone(),
+        };
+        let cmd_rx = CommandReceiver::new(cmd_rx, false);
+        let worker = Worker {
+            id: 0,
+            state_machine: sm,
+            resp_tx,
+        };
+        Box::pin(worker.worker_loop(log_reader, cmd_rx))
+    };
 
-    tracing::info!("--- start read [2,2] even though apply [1,1] will need notification capacity");
+    tracing::info!("--- poll the worker in this task until apply [1,1] and read [2,2] are both held");
     {
         let (cmd, _rx) = apply_cmd(1, 1);
         let sent = cmd_tx.send(cmd).await;
-        assert!(sent.is_ok(), "the worker is running");
-        wait_event(&events, "apply [1,1]").await;
+        assert!(sent.is_ok(), "the command slot is empty");
+        drive_until(&mut worker, &events, "apply [1,1]").await;
         let (cmd, _rx) = apply_cmd(2, 2);
         let sent = cmd_tx.send(cmd).await;
-        assert!(sent.is_ok(), "the worker is running");
-        wait_event(&events, "read [2,2]").await;
-        drop(apply_1);
-        wait_event(&events, "done [1,1]").await;
-        let cmd = record_func("func");
-        let sent = cmd_tx.send(cmd).await;
-        assert!(sent.is_ok(), "the worker is running");
+        assert!(sent.is_ok(), "the worker took apply [1,1] from the command slot");
+        drive_until(&mut worker, &events, "read [2,2]").await;
     }
 
-    tracing::info!("--- fill the command channel and drain the earlier notification while read [2,2] stays held");
-    let (cmd, _rx) = apply_cmd(3, 3);
-    let send = cmd_tx.send(cmd);
-    let sent = UTConfig::<()>::timeout(WAIT_TIMEOUT, send).await?;
-    let accepted = sent.is_ok();
-    assert!(accepted, "the worker retains the function and frees command capacity");
-    let cmd = record_func("tail_func");
-    let mut send = Box::pin(cmd_tx.send(cmd));
+    tracing::info!("--- release apply [1,1]; the poll recording done [1,1] then waits in the notification send");
     {
+        drop(apply_1);
+        drive_until(&mut worker, &events, "done [1,1]").await;
+        let got = event_snapshot(&events);
+        let want = vec!["read [1,1]", "apply [1,1]", "read [2,2]", "done [1,1]"];
+        assert_eq!(want, got);
+    }
+
+    tracing::info!("--- spawn the blocked worker; queue apply [3,3], a function barrier, then apply [4,4]");
+    let _running = UTConfig::<()>::spawn(worker);
+    let send = {
+        let (cmd, _rx) = apply_cmd(3, 3);
+        let sent = cmd_tx.send(cmd).await;
+        assert!(sent.is_ok(), "the worker took apply [2,2] from the command slot");
+        let send = cmd_tx.send(record_func("func"));
+        let sent = UTConfig::<()>::timeout(WAIT_TIMEOUT, send).await?;
+        assert!(sent.is_ok(), "the worker takes apply [3,3] and frees command capacity");
+        let (cmd, _rx) = apply_cmd(4, 4);
+        let send = cmd_tx.send(cmd);
+        let sent = UTConfig::<()>::timeout(WAIT_TIMEOUT, send).await?;
+        let accepted = sent.is_ok();
+        assert!(accepted, "the worker retains the function and frees command capacity");
+        let mut send = Box::pin(cmd_tx.send(record_func("tail_func")));
         let polled = futures_util::poll!(send.as_mut());
-        let pending = polled.is_pending();
-        assert!(pending, "apply [3,3] occupies the only command slot");
+        assert!(polled.is_pending(), "apply [4,4] occupies the only command slot");
+        send
+    };
+
+    tracing::info!("--- release read [2,2] and drain nothing; the serial reader forwards it and starts read [3,3]");
+    {
+        drop(read_2);
+        wait_event(&events, "read [3,3]").await;
+        let got = event_snapshot(&events);
+        let want = vec!["read [1,1]", "apply [1,1]", "read [2,2]", "done [1,1]", "read [3,3]"];
+        assert_eq!(want, got);
+    }
+
+    tracing::info!("--- drain the notifications while read [3,3] stays held; the applier then applies [2,2]");
+    {
         let applied = UTConfig::<()>::timeout(WAIT_TIMEOUT, recv_applied(&mut resp_rx)).await??;
         assert_eq!((0, 1, log_id(1, 0, 0)), applied);
         let applied = UTConfig::<()>::timeout(WAIT_TIMEOUT, recv_applied(&mut resp_rx)).await??;
         assert_eq!((1, 2, log_id(1, 0, 1)), applied);
-    }
-
-    tracing::info!("--- release read [2,2] and finish every command");
-    {
-        drop(read_2);
-        let sent = UTConfig::<()>::timeout(WAIT_TIMEOUT, send).await?;
-        assert!(sent.is_ok(), "the worker frees command capacity");
         let applied = UTConfig::<()>::timeout(WAIT_TIMEOUT, recv_applied(&mut resp_rx)).await??;
         assert_eq!((2, 3, log_id(1, 0, 2)), applied);
-        let applied = UTConfig::<()>::timeout(WAIT_TIMEOUT, recv_applied(&mut resp_rx)).await??;
-        assert_eq!((3, 4, log_id(1, 0, 3)), applied);
-        wait_event(&events, "tail_func").await;
-        let got = events.lock().unwrap().clone();
+        let got = event_snapshot(&events);
         let want = vec![
             "read [1,1]",
             "apply [1,1]",
             "read [2,2]",
             "done [1,1]",
+            "read [3,3]",
             "apply [2,2]",
             "done [2,2]",
-            "func",
+        ];
+        assert_eq!(want, got);
+    }
+
+    tracing::info!("--- release read [3,3] and finish every command in FIFO order");
+    {
+        drop(read_3);
+        let sent = UTConfig::<()>::timeout(WAIT_TIMEOUT, send).await?;
+        assert!(sent.is_ok(), "the worker frees command capacity");
+        let applied = UTConfig::<()>::timeout(WAIT_TIMEOUT, recv_applied(&mut resp_rx)).await??;
+        assert_eq!((3, 4, log_id(1, 0, 3)), applied);
+        let applied = UTConfig::<()>::timeout(WAIT_TIMEOUT, recv_applied(&mut resp_rx)).await??;
+        assert_eq!((4, 5, log_id(1, 0, 4)), applied);
+        wait_event(&events, "tail_func").await;
+        let got = event_snapshot(&events);
+        let want = vec![
+            "read [1,1]",
+            "apply [1,1]",
+            "read [2,2]",
+            "done [1,1]",
             "read [3,3]",
+            "apply [2,2]",
+            "done [2,2]",
             "apply [3,3]",
             "done [3,3]",
+            "func",
+            "read [4,4]",
+            "apply [4,4]",
+            "done [4,4]",
             "tail_func",
         ];
         assert_eq!(want, got);
