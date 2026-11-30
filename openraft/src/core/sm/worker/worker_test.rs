@@ -28,6 +28,7 @@ use crate::core::sm::CommandResult;
 use crate::core::sm::Response;
 use crate::core::sm::apply_batch::ApplyBatch;
 use crate::core::sm::command_receiver::CommandReceiver;
+use crate::core::sm::handle::Handle;
 use crate::core::sm::worker::Worker;
 use crate::core::sm::worker::intake::Intake;
 use crate::core::sm::worker::progress::Progress;
@@ -211,12 +212,15 @@ fn record_func(name: &'static str) -> Command<UTConfig, RecordingStateMachine> {
 }
 
 /// Spawn a worker on `sm` with a log reader that records into `sm.events`.
+///
+/// The returned handle keeps a clone of `cmd_tx`, so the command channel stays open while the
+/// handle lives, and holds the join handle of the worker task.
 fn spawn_worker(
     sm: RecordingStateMachine,
     cmd_tx: MpscSenderOf<UTConfig, Command<UTConfig, RecordingStateMachine>>,
     cmd_rx: MpscReceiverOf<UTConfig, Command<UTConfig, RecordingStateMachine>>,
     resp_tx: MpscSenderOf<UTConfig, Notification<UTConfig>>,
-) -> impl Sized {
+) -> Handle<UTConfig, RecordingStateMachine> {
     let log_reader = BlankLogReader {
         events: sm.events.clone(),
         gates: sm.gates.clone(),
@@ -1147,7 +1151,10 @@ async fn closed_command_channel_finishes_the_current_apply_async() -> anyhow::Re
     let (cmd_tx, cmd_rx) = UTConfig::<()>::mpsc(1);
     let (resp_tx, mut resp_rx) = UTConfig::<()>::mpsc(1);
     let apply_1 = gates.gate("apply", 1);
-    let handle = spawn_worker(sm, cmd_tx.clone(), cmd_rx, resp_tx);
+    let Handle {
+        cmd_tx: handle_tx,
+        join_handle,
+    } = spawn_worker(sm, cmd_tx.clone(), cmd_rx, resp_tx);
 
     tracing::info!("--- close the command channel while the current apply remains held and no prefetch is available");
     {
@@ -1157,7 +1164,7 @@ async fn closed_command_channel_finishes_the_current_apply_async() -> anyhow::Re
         assert!(accepted, "the worker is running");
         wait_event(&events, "apply [1,1]").await;
         drop(cmd_tx);
-        drop(handle);
+        drop(handle_tx);
         drop(apply_1);
     }
 
@@ -1174,6 +1181,14 @@ async fn closed_command_channel_finishes_the_current_apply_async() -> anyhow::Re
         let actual = event_snapshot(&events);
         let expected = vec!["read [1,1]", "apply [1,1]", "done [1,1]"];
         assert_eq!(expected, actual);
+    }
+
+    tracing::info!("--- join the worker: a panic would also close the notification channel");
+    {
+        let joining = UTConfig::<()>::timeout(WAIT_TIMEOUT, join_handle);
+        let joined = joining.await?;
+        let returned = joined.is_ok();
+        assert!(returned, "the worker task returns without panicking: {joined:?}");
     }
     Ok(())
 }
