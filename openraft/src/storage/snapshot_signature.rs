@@ -82,8 +82,9 @@ where CLID: RaftCommittedLeaderId
     }
 }
 
-/// Hand-written rather than `#[serde(into = "SnapshotSignatureWire<CLID>")]`, which would
-/// require `Self: Clone` and thus narrow this impl to `CLID: Clone`.
+/// Hand-written rather than `#[serde(into = "SnapshotSignatureWire<CLID>")]`: `into` converts
+/// an owned value, so every serialization would clone the signature, including its boxed
+/// membership log id when present. Writing the fields from `&self` avoids that copy.
 #[cfg(feature = "serde")]
 impl<CLID> serde::Serialize for SnapshotSignature<CLID>
 where CLID: RaftCommittedLeaderId
@@ -116,9 +117,12 @@ mod tests {
             last_membership_log_id: Some(Box::new(log_id(4, 5, 6))),
         };
 
-        // Three fields, the last an empty `snapshot_id`. The count is the compatibility
-        // contract: a positional format (bincode, postcard) encodes only the count, so this
-        // assertion is what keeps errors readable to 0.9 peers there too.
+        // The JSON output names each field with its value: three fields in order, the last an
+        // empty `snapshot_id`, and reading it back gives the same signature. Bincode writes
+        // only the field values, in this order; the bincode tests in
+        // `tests/tests/snapshot_streaming/t10_wire_compat_09.rs` check that this layout
+        // matches 0.9 in both directions. The signature keeps its 0.9 layout, but a whole
+        // `StorageError` still cannot be read across these versions; see the type's docs.
         let want = r#"{"last_log_id":{"leader_id":{"term":1,"node_id":2},"index":3},"last_membership_log_id":{"leader_id":{"term":4,"node_id":5},"index":6},"snapshot_id":""}"#;
 
         assert_eq!(want, serde_json::to_string(&sig).unwrap());
