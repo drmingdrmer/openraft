@@ -93,8 +93,11 @@ where C: RaftTypeConfig
     /// published only at the end of `apply()`, delay responses or the client-visible
     /// acknowledgement until publication.
     ///
-    /// Note that for a membership log, the implementation needs to do nothing about it, except
-    /// storing it.
+    /// The membership in an entry needs nothing beyond being stored. With the default
+    /// [`EntryPayload`], a membership entry carries no application data, so storing its
+    /// membership is all it needs. A custom payload may carry application data beside the
+    /// membership, because [`RaftPayload::with_membership()`] may keep the payload's other
+    /// fields: apply that data as for any other entry.
     ///
     /// Openraft calls `apply()` at most once at a time. One call may cover several commit
     /// advances: while a call runs, the commits that arrive queue up, and the worker applies the
@@ -123,6 +126,8 @@ where C: RaftTypeConfig
     /// every acknowledged entry. The membership-ahead allowance in [`Self::applied_state`] still
     /// applies when the required logs remain available.
     ///
+    /// [`EntryPayload`]: crate::entry::EntryPayload
+    /// [`RaftPayload::with_membership()`]: crate::entry::RaftPayload::with_membership
     /// [`RaftLogStorage::save_committed()`]: crate::storage::RaftLogStorage::save_committed
     /// [`MetricsRecorder::record_apply_batch()`]: crate::metrics::MetricsRecorder::record_apply_batch
     /// [`RaftLogReader::entries_stream()`]: crate::storage::RaftLogReader::entries_stream
