@@ -133,26 +133,43 @@ fn test_segment_iter_misaligned_boundaries() {
     assert_eq!(segments[2].values[Stage::Received.index()], t(11));
 }
 
+/// Stages that record batches of different sizes evict different boundaries. The observation
+/// starts at the greatest boundary evicted, so a smaller one evicted later does not bring back the
+/// logs that an earlier eviction discarded.
 #[test]
 fn test_segment_iter_different_begin() {
     let base = C::now();
-    let t = |ms: u64| instant_at(base, ms);
+    // A distinct timestamp for each stage and batch, increasing in stage order.
+    let at = |stage: Stage, right: u64| instant_at(base, 100 * stage.index() as u64 + right);
 
     let mut latency = LS::new(2, 0);
 
-    let t1 = [t(1); 6];
-    let t2 = [t(2); 6];
-    let t3 = [t(3); 6];
-    record_all(&mut latency, 10, t1);
-    record_all(&mut latency, 20, t2);
-    record_all(&mut latency, 30, t3);
+    // Batches of five logs: the first three stages evict 5, 10, 15, then 20.
+    for right in [5, 10, 15, 20, 25, 30] {
+        latency.proposed(right, at(Stage::Proposed, right));
+        latency.received(right, at(Stage::Received, right));
+        latency.submitted(right, at(Stage::Submitted, right));
+    }
+    // Batches of ten logs: the last three stages evict only 10.
+    for right in [10, 20, 30] {
+        latency.persisted(right, at(Stage::Persisted, right));
+        latency.committed(right, at(Stage::Committed, right));
+        latency.applied(right, at(Stage::Applied, right));
+    }
 
-    let segments: Vec<_> = latency.segments().collect();
-    assert_eq!(segments.len(), 2);
-    assert_eq!(segments[0].range, 10..20);
-    assert_eq!(segments[0].values[Stage::Proposed.index()], t(2));
-    assert_eq!(segments[1].range, 20..30);
-    assert_eq!(segments[1].values[Stage::Proposed.index()], t(3));
+    // The first three stages come from their batch ending at `right`, the last three from their
+    // batch ending at 30.
+    let values = |right: u64| {
+        [
+            at(Stage::Proposed, right),
+            at(Stage::Received, right),
+            at(Stage::Submitted, right),
+            at(Stage::Persisted, 30),
+            at(Stage::Committed, 30),
+            at(Stage::Applied, 30),
+        ]
+    };
+    assert_eq!(vec![(20..25, values(25)), (25..30, values(30))], segments_of(&latency));
 }
 
 #[test]
