@@ -16,6 +16,7 @@ use crate::async_runtime::MpscSender;
 use crate::core::SharedReplicateBatch;
 use crate::core::notification::Notification;
 use crate::core::sm::Command;
+use crate::engine::quorum_loss_probe::QuorumLossProbe;
 use crate::engine::testing::UTConfig;
 use crate::engine::testing::UTLeaderId;
 use crate::engine::testing::log_id;
@@ -41,14 +42,17 @@ use crate::replication::snapshot_transmitter_handle::SnapshotTransmitterHandle;
 use crate::type_config::OneshotSender;
 use crate::type_config::TypeConfigExt;
 use crate::type_config::alias::DefaultEntryOf;
+use crate::type_config::alias::InstantOf;
 use crate::type_config::alias::LogIdOf;
 use crate::type_config::alias::MpscReceiverOf;
+use crate::type_config::alias::MpscSenderOf;
 use crate::type_config::alias::OneshotSenderOf;
 use crate::type_config::alias::SmSnapshotOf;
 use crate::type_config::alias::SnapshotMetaOf;
 use crate::type_config::alias::SnapshotOf;
 use crate::type_config::alias::StoredMembershipOf;
 use crate::type_config::alias::VoteOf;
+use crate::type_config::alias::WatchSenderOf;
 use crate::type_config::async_runtime::hook_runtime::HookRuntime;
 use crate::vote::raft_vote::RaftVoteExt;
 
@@ -271,11 +275,22 @@ fn snapshot(index: u64) -> SmSnapshotOf<C, ()> {
     }
 }
 
-/// The channels a test drives and watches a snapshot transmitter through.
+/// The channels a test drives and watches a snapshot transmitter through, and the transmitter
+/// task itself.
 struct Harness {
     cmd_rx: MpscReceiverOf<C, Command<C>>,
     rx_notify: MpscReceiverOf<C, Notification<C>>,
     sent: Arc<Mutex<Vec<Option<LogIdOf<C>>>>>,
+
+    /// The transmitter task, with the cancellation sender that keeps it running.
+    transmitter: SnapshotTransmitterHandle<C>,
+
+    /// The command and quorum-loss probe senders, held open so that the transmitter exits only on
+    /// its own.
+    senders: (
+        MpscSenderOf<C, Command<C>>,
+        WatchSenderOf<C, Option<QuorumLossProbe<InstantOf<C>>>>,
+    ),
 }
 
 impl Harness {
@@ -288,7 +303,8 @@ impl Harness {
         tx
     }
 
-    /// Wait for the next notification to RaftCore, or `None` once the transmitter has exited.
+    /// Wait for the next notification to RaftCore, or `None` once the transmitter has ended,
+    /// whether it returned or panicked.
     async fn next_notification(&mut self) -> Option<Notification<C>> {
         C::timeout(TEST_TIMEOUT, self.rx_notify.recv()).await.unwrap()
     }
@@ -297,14 +313,26 @@ impl Harness {
     fn sent(&self) -> Vec<Option<LogIdOf<C>>> {
         self.sent.lock().unwrap().clone()
     }
+
+    /// Wait for the transmitter task to end, and require that it returned rather than panicked.
+    ///
+    /// Every channel of the transmitter stays open until the task has ended, so the task must
+    /// exit on its own: dropping the cancellation sender first would end it by cancellation.
+    async fn join(self) {
+        let SnapshotTransmitterHandle {
+            _join_handle: join,
+            _tx_cancel: cancel,
+        } = self.transmitter;
+        let joined = C::timeout(TEST_TIMEOUT, join).await;
+        let returned = joined.expect("the transmitter must end within the test timeout");
+        returned.expect("the transmitter must return without panicking");
+        drop((cancel, self.senders));
+    }
 }
 
 /// Spawn the transmitter of inflight operation 7, which sends a snapshot from the leader of
-/// [`leader_vote()`] to node 1 over a network whose transfers return `results` in order. Next to
-/// the harness, it returns a value that keeps the other channels of the transmitter open.
-fn spawn_transmitter(
-    results: impl IntoIterator<Item = Result<SnapshotResponse<C>, StreamingError<C>>>,
-) -> (Harness, impl Sized) {
+/// [`leader_vote()`] to node 1 over a network whose transfers return `results` in order.
+fn spawn_transmitter(results: impl IntoIterator<Item = Result<SnapshotResponse<C>, StreamingError<C>>>) -> Harness {
     let (cmd_tx, cmd_rx) = C::mpsc(1);
     let snapshot_reader = SnapshotReader {
         cmd_tx: cmd_tx.downgrade(),
@@ -328,7 +356,7 @@ fn spawn_transmitter(
         results: results.into_iter().collect(),
         sent: sent.clone(),
     };
-    let handle = SnapshotTransmitter::<C, ScriptedNetwork>::spawn(
+    let transmitter = SnapshotTransmitter::<C, ScriptedNetwork>::spawn(
         context,
         network,
         snapshot_reader,
@@ -336,12 +364,13 @@ fn spawn_transmitter(
         cancel_tx,
     );
 
-    let harness = Harness {
+    Harness {
         cmd_rx,
         rx_notify,
         sent,
-    };
-    (harness, (cmd_tx, handle, probe_tx))
+        transmitter,
+        senders: (cmd_tx, probe_tx),
+    }
 }
 
 /// Unwrap `notification`, which must be the progress that credits node 1 with a matching log
@@ -365,7 +394,7 @@ fn expect_matching(notification: Option<Notification<C>>) -> (Option<LogIdOf<C>>
 #[test]
 fn successful_transfer_credits_the_sent_snapshot() {
     C::run(async {
-        let (mut h, _channels) = spawn_transmitter([Ok(SnapshotResponse::new(leader_vote()))]);
+        let mut h = spawn_transmitter([Ok(SnapshotResponse::new(leader_vote()))]);
 
         tracing::info!("--- the state machine hands over its snapshot through log 5, and node 1 installs it");
         {
@@ -396,6 +425,7 @@ fn successful_transfer_credits_the_sent_snapshot() {
                 notification.display()
             );
             assert_eq!(vec![Some(log_id(1, 0, 5))], h.sent());
+            h.join().await;
         }
     });
 }
@@ -414,7 +444,7 @@ fn failed_transfer_credits_nothing() {
         });
         let network = StreamingError::Network(NetworkError::from_string("connection reset"));
         let succeed = Ok(SnapshotResponse::new(leader_vote()));
-        let (mut h, _channels) = spawn_transmitter([Err(timeout), Err(network), succeed]);
+        let mut h = spawn_transmitter([Err(timeout), Err(network), succeed]);
 
         tracing::info!("--- the transfers of the snapshots through logs 5 and 6 fail");
         {
@@ -454,6 +484,7 @@ fn failed_transfer_credits_nothing() {
             );
             let expected = vec![Some(log_id(1, 0, 5)), Some(log_id(1, 0, 6)), Some(log_id(1, 0, 8))];
             assert_eq!(expected, h.sent());
+            h.join().await;
         }
     });
 }
@@ -464,7 +495,7 @@ fn failed_transfer_credits_nothing() {
 fn transfer_answered_with_a_higher_vote_credits_nothing() {
     C::run(async {
         let higher = VoteOf::<C>::new_committed(2, 1);
-        let (mut h, _channels) = spawn_transmitter([Ok(SnapshotResponse::new(higher))]);
+        let mut h = spawn_transmitter([Ok(SnapshotResponse::new(higher))]);
 
         tracing::info!("--- node 1 has voted for a newer leader, and rejects the snapshot through log 5");
         {
@@ -489,6 +520,7 @@ fn transfer_answered_with_a_higher_vote_credits_nothing() {
                 "expect no progress, got: {}",
                 notification.display()
             );
+            h.join().await;
         }
     });
 }
