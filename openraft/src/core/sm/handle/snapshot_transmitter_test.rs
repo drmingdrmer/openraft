@@ -10,12 +10,14 @@ use super::SnapshotReader;
 use crate::Config;
 use crate::OptionalSend;
 use crate::RaftNetworkFactory;
+use crate::RaftTypeConfig;
 use crate::async_runtime::MpscReceiver;
 use crate::async_runtime::MpscSender;
 use crate::core::SharedReplicateBatch;
 use crate::core::notification::Notification;
 use crate::core::sm::Command;
 use crate::engine::testing::UTConfig;
+use crate::engine::testing::UTLeaderId;
 use crate::engine::testing::log_id;
 use crate::errors::NetworkError;
 use crate::errors::RPCError;
@@ -38,6 +40,7 @@ use crate::replication::snapshot_transmitter::SnapshotTransmitter;
 use crate::replication::snapshot_transmitter_handle::SnapshotTransmitterHandle;
 use crate::type_config::OneshotSender;
 use crate::type_config::TypeConfigExt;
+use crate::type_config::alias::DefaultEntryOf;
 use crate::type_config::alias::LogIdOf;
 use crate::type_config::alias::MpscReceiverOf;
 use crate::type_config::alias::OneshotSenderOf;
@@ -46,15 +49,44 @@ use crate::type_config::alias::SnapshotMetaOf;
 use crate::type_config::alias::SnapshotOf;
 use crate::type_config::alias::StoredMembershipOf;
 use crate::type_config::alias::VoteOf;
+use crate::type_config::async_runtime::hook_runtime::HookRuntime;
 use crate::vote::raft_vote::RaftVoteExt;
 
 type C = UTConfig;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// A type config on [`HookRuntime`]: Tokio, with an mpsc sender that can run a hook when a send
+/// returns `Pending`, to cancel a snapshot acquisition only after its request waits on a full
+/// command queue.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
+struct HookConfig;
+
+impl RaftTypeConfig for HookConfig {
+    type D = u64;
+    type R = ();
+    type NodeId = u64;
+    type Node = ();
+    type Term = u64;
+    type LeaderId = UTLeaderId;
+    type Vote = crate::impls::Vote<Self::LeaderId>;
+    type Membership = crate::impls::Membership<Self::NodeId, Self::Node>;
+    type MembershipEdit = crate::impls::ChangeMembers<Self::NodeId, Self::Node>;
+    type Payload = crate::impls::EntryPayload<Self::D, Self::Membership>;
+    type Entry = DefaultEntryOf<Self>;
+    type AsyncRuntime = HookRuntime;
+    type Responder<T>
+        = crate::impls::OneshotResponder<Self, T>
+    where T: OptionalSend + 'static;
+    type Batch<T>
+        = crate::impls::InlineBatch<T>
+    where T: OptionalSend + 'static;
+    type ErrorSource = anyerror::AnyError;
+}
+
 struct UnusedNetwork;
 
-impl RaftNetworkFactory<C> for UnusedNetwork {
+impl RaftNetworkFactory<HookConfig> for UnusedNetwork {
     type Network = Self;
 
     async fn new_client(&mut self, _target: u64, _node: &()) -> Self {
@@ -62,51 +94,62 @@ impl RaftNetworkFactory<C> for UnusedNetwork {
     }
 }
 
-impl RaftNetworkV2<C> for UnusedNetwork {
+impl RaftNetworkV2<HookConfig> for UnusedNetwork {
     type SnapshotData = ();
 
     async fn append_entries(
         &mut self,
-        _rpc: AppendEntriesRequest<C>,
+        _rpc: AppendEntriesRequest<HookConfig>,
         _option: RPCOption,
-    ) -> Result<AppendResult<C>, RPCError<C>> {
+    ) -> Result<AppendResult<HookConfig>, RPCError<HookConfig>> {
         unreachable!("snapshot acquisition must be canceled before networking")
     }
 
-    async fn vote(&mut self, _rpc: VoteRequest<C>, _option: RPCOption) -> Result<VoteResponse<C>, RPCError<C>> {
+    async fn vote(
+        &mut self,
+        _rpc: VoteRequest<HookConfig>,
+        _option: RPCOption,
+    ) -> Result<VoteResponse<HookConfig>, RPCError<HookConfig>> {
         unreachable!("snapshot acquisition must be canceled before networking")
     }
 
     async fn full_snapshot(
         &mut self,
-        _vote: VoteOf<C>,
-        _snapshot: SnapshotOf<C, ()>,
+        _vote: VoteOf<HookConfig>,
+        _snapshot: SnapshotOf<HookConfig, ()>,
         _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         _option: RPCOption,
-    ) -> Result<SnapshotResponse<C>, StreamingError<C>> {
+    ) -> Result<SnapshotResponse<HookConfig>, StreamingError<HookConfig>> {
         unreachable!("snapshot acquisition must be canceled before networking")
     }
 }
 
 #[test]
 fn cancel_snapshot_acquisition_before_delivery_or_response() {
-    C::run(async {
+    HookConfig::run(async {
         for deliver_request in [false, true] {
             tracing::info!(
                 deliver_request,
                 "cancel acquisition while the state machine cannot return a snapshot"
             );
-            let (cmd_tx, mut cmd_rx) = C::mpsc(1);
-            if !deliver_request {
+            let (cmd_tx, mut cmd_rx) = HookConfig::mpsc(1);
+            let request_blocked = if deliver_request {
+                None
+            } else {
                 cmd_tx.send(Command::BuildSnapshot).await.unwrap();
-            }
+                let (blocked_tx, blocked_rx) = HookConfig::oneshot();
+                cmd_tx.on_send_pending(move || {
+                    blocked_tx.send(()).ok();
+                });
+                Some(blocked_rx)
+            };
             let snapshot_reader = SnapshotReader {
                 cmd_tx: cmd_tx.downgrade(),
             };
-            let (cancel_tx, cancel_rx) = C::watch_channel(());
-            let (_probe_tx, quorum_loss_probe_rx) = C::watch_channel(None);
-            let (tx_notify, mut rx_notify) = C::mpsc(1);
-            let vote = VoteOf::<C>::new(1, 0);
+            let (cancel_tx, cancel_rx) = HookConfig::watch_channel(());
+            let (_probe_tx, quorum_loss_probe_rx) = HookConfig::watch_channel(None);
+            let (tx_notify, mut rx_notify) = HookConfig::mpsc(1);
+            let vote = VoteOf::<HookConfig>::new(1, 0);
             let context = ReplicationContext {
                 id: 0,
                 target: 1,
@@ -118,21 +161,27 @@ fn cancel_snapshot_acquisition_before_delivery_or_response() {
                 replicate_batch: SharedReplicateBatch::new(),
                 quorum_loss_probe_rx,
             };
-            let handle = SnapshotTransmitter::<C, UnusedNetwork>::spawn(
+            let handle = SnapshotTransmitter::<HookConfig, UnusedNetwork>::spawn(
                 context,
                 UnusedNetwork,
                 snapshot_reader,
                 InflightId::new(1),
                 cancel_tx,
             );
-            let response_tx = if deliver_request {
-                let command = C::timeout(TEST_TIMEOUT, cmd_rx.recv()).await.unwrap();
-                let Some(Command::GetSnapshot { tx }) = command else {
-                    panic!("expected a snapshot acquisition command");
-                };
-                Some(tx)
-            } else {
-                None
+            let response_tx = match request_blocked {
+                None => {
+                    let command = HookConfig::timeout(TEST_TIMEOUT, cmd_rx.recv()).await.unwrap();
+                    let Some(Command::GetSnapshot { tx }) = command else {
+                        panic!("expected a snapshot acquisition command");
+                    };
+                    Some(tx)
+                }
+                Some(request_blocked) => {
+                    tracing::info!("wait until the snapshot request blocks on the full command queue");
+                    let blocked = HookConfig::timeout(TEST_TIMEOUT, request_blocked).await.unwrap();
+                    blocked.unwrap();
+                    None
+                }
             };
 
             let SnapshotTransmitterHandle {
@@ -140,9 +189,9 @@ fn cancel_snapshot_acquisition_before_delivery_or_response() {
                 _tx_cancel: cancel,
             } = handle;
             drop(cancel);
-            let joined = C::timeout(TEST_TIMEOUT, join).await.unwrap();
+            let joined = HookConfig::timeout(TEST_TIMEOUT, join).await.unwrap();
             joined.unwrap();
-            let notification = rx_notify.recv().await;
+            let notification = HookConfig::timeout(TEST_TIMEOUT, rx_notify.recv()).await.unwrap();
             let closed = notification.is_none();
             assert!(
                 closed,
@@ -158,7 +207,7 @@ fn cancel_snapshot_acquisition_before_delivery_or_response() {
                 assert_eq!(Some(Command::BuildSnapshot), command);
             }
             drop(cmd_tx);
-            let command = cmd_rx.recv().await;
+            let command = HookConfig::timeout(TEST_TIMEOUT, cmd_rx.recv()).await.unwrap();
             assert_eq!(None, command);
         }
     });
