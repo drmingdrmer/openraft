@@ -212,7 +212,8 @@ fn test_changed_node_replaces_the_worker_and_its_client() {
             heartbeat_interval: HEARTBEAT_MS,
             ..Config::default()
         });
-        let mut handle = HeartbeatWorkersHandle::<C>::new(1, config);
+        let (_probe_tx, probe_rx) = C::watch_channel(None);
+        let mut handle = HeartbeatWorkersHandle::<C>::new(1, config, probe_rx);
         let (mut factory, mut sent_rx) = RecordingFactory::new();
         factory.blocking.lock().unwrap().insert("old".to_string());
         let (tx_notification, mut rx_notification) = C::mpsc(16);
@@ -279,7 +280,8 @@ fn test_removed_target_is_stopped_and_readded_with_a_new_client() {
             heartbeat_interval: HEARTBEAT_MS,
             ..Config::default()
         });
-        let mut handle = HeartbeatWorkersHandle::<C>::new(1, config);
+        let (_probe_tx, probe_rx) = C::watch_channel(None);
+        let mut handle = HeartbeatWorkersHandle::<C>::new(1, config, probe_rx);
         let (mut factory, mut sent_rx) = RecordingFactory::new();
         let (tx_notification, mut rx_notification) = C::mpsc(16);
         let vote = leader_vote(1);
@@ -321,7 +323,8 @@ fn test_close_old_replaces_workers_for_a_new_leader_vote() {
             heartbeat_interval: HEARTBEAT_MS,
             ..Config::default()
         });
-        let mut handle = HeartbeatWorkersHandle::<C>::new(1, config);
+        let (_probe_tx, probe_rx) = C::watch_channel(None);
+        let mut handle = HeartbeatWorkersHandle::<C>::new(1, config, probe_rx);
         let (mut factory, mut sent_rx) = RecordingFactory::new();
         let (tx_notification, mut rx_notification) = C::mpsc(16);
 
