@@ -849,12 +849,13 @@ are invoked when this node becomes or stops being the leader.
 
 ```rust,ignore
 let service_handle = Arc::new(Mutex::new(None));
-let service_handle_clone = service_handle.clone();
+let service_for_start = service_handle.clone();
+let service_for_stop = service_handle.clone();
 
 let mut watch_handle = raft.on_leader_change(
     // start: called when this node becomes leader
     move |_leader_id| {
-        let service_handle = service_handle_clone.clone();
+        let service_handle = service_for_start.clone();
         async move {
             let mut handle = service_handle.lock().unwrap();
             if handle.is_none() {
@@ -864,7 +865,7 @@ let mut watch_handle = raft.on_leader_change(
     },
     // stop: called when this node is no longer leader
     move |_old_leader_id| {
-        let service_handle = service_handle.clone();
+        let service_handle = service_for_stop.clone();
         async move {
             let mut handle = service_handle.lock().unwrap();
             if let Some(h) = handle.take() {
@@ -874,8 +875,14 @@ let mut watch_handle = raft.on_leader_change(
     },
 );
 
-// Later, when shutting down:
+// Later, when shutting down: `close()` waits for a running callback to
+// return, but does not call `stop`, so shut down a service that still runs.
+// Take it out first, so that the lock is released before the `await`.
 watch_handle.close().await;
+let remaining = service_handle.lock().unwrap().take();
+if let Some(h) = remaining {
+    h.shutdown().await;
+}
 ```
 
 For more fine-grained control over all leader changes in the cluster (not just
@@ -891,7 +898,8 @@ this node), use [`Raft::on_cluster_leader_change()`][] instead.
 - **Stop when leadership ends**: `stop` fires once the metrics stop showing
   that leadership: the node follows another leader, campaigns again, steps down
   as a removed leader, or stops. Closing the watch handle ends the callbacks
-  without a `stop` call, so stop a service that still runs yourself.
+  without a `stop` call, so stop a service that still runs yourself, as the
+  example does after `close()` returns.
 
 - **Alternating callbacks**: The `start` and `stop` callbacks are guaranteed
   to be called in alternating order: `start` → `stop` → `start` → `stop` → ...
