@@ -5,6 +5,7 @@ use anyhow::Result;
 use maplit::hashmap;
 use openraft::Config;
 use openraft::RaftLogReader;
+use openraft::RaftSnapshotBuilder;
 use openraft::ReadPolicy;
 use openraft::ServerState;
 use openraft::StorageError;
@@ -16,6 +17,7 @@ use openraft::errors::RaftError;
 use openraft::impls::ProgressResponder;
 use openraft::raft::ClientWriteResponse;
 use openraft::raft::VoteRequest;
+use openraft::storage::RaftStateMachine;
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::alias::JoinHandleOf;
 use openraft::type_config::alias::LogIdOf;
@@ -978,6 +980,11 @@ async fn bounded_send_resumes_without_notification() -> Result<()> {
 }
 
 /// A bounded command send drains notifications while the worker waits for notification capacity.
+///
+/// RaftCore leaves a log purge with the purge's completion notification in the capacity-one
+/// notification channel, then sends a snapshot command into the full command channel. The worker
+/// can report its pending apply, and then take another command, only after RaftCore receives that
+/// notification, which RaftCore can do only while it waits to send.
 #[tracing::instrument]
 #[test_harness::test(harness = ut_harness)]
 async fn bounded_send_handles_full_notification_channel() -> Result<()> {
@@ -1003,40 +1010,23 @@ async fn bounded_send_handles_full_notification_channel() -> Result<()> {
 
     tracing::info!(
         log_index,
-        "--- pause the worker and fill both command slots with applies"
+        "--- hold the state machine in a snapshot build that RaftCore did not request, so that applies wait inside the worker"
     );
-    let (started, release) = admit_gate(&n0).await?;
-    started.await?;
-    let mut writes = vec![];
-    for serial in 1..=2 {
+    let (sm_gate, build) = {
+        let gate = sm.block.pause(BlockOperation::BuildSnapshot);
+        let mut builder = sm.clone().get_snapshot_builder().await;
+        let build = TypeConfig::spawn(async move { builder.build_snapshot().await });
+        TypeConfig::timeout(WAIT_TIMEOUT, gate.entered()).await?;
+        (gate, build)
+    };
+
+    tracing::info!(
+        log_index,
+        "--- commit a write, queue an observer that the worker takes behind the waiting apply, then fill both command slots"
+    );
+    let (write, mut observed) = {
         log_index += 1;
-        let write = commit_write(&router, serial, log_index).await?;
-        writes.push(write);
-    }
-
-    tracing::info!(
-        log_index,
-        "--- hold the core in a purge while the worker fills notifications"
-    );
-    let purge_gate = sm.block.pause(BlockOperation::PurgeLog);
-    {
-        n0.trigger().purge_log(first_snapshot.index()).await?;
-        TypeConfig::timeout(WAIT_TIMEOUT, purge_gate.entered()).await?;
-        drop(release);
-        let responses = write_responses(writes).await?;
-        let expected = vec![
-            (log_id(1, 0, 2), ClientResponse(None)),
-            (log_id(1, 0, 3), ClientResponse(Some("request-1".to_string()))),
-        ];
-        assert_eq!(expected, responses);
-    }
-
-    tracing::info!(
-        log_index,
-        "--- fill both command slots while the worker waits to report its second apply"
-    );
-    let observed = {
-        n0.external_state_machine_request(|_| Box::pin(async {})).await?;
+        let write = commit_write(&router, 1, log_index).await?;
         let (observed_tx, observed_rx) = TypeConfig::oneshot();
         n0.external_state_machine_request(move |sm: &mut MemStateMachine| {
             Box::pin(async move {
@@ -1045,31 +1035,73 @@ async fn bounded_send_handles_full_notification_channel() -> Result<()> {
             })
         })
         .await?;
-        observed_rx
+        for _ in 0..2 {
+            n0.external_state_machine_request(|_| Box::pin(async {})).await?;
+        }
+        let probe = n0.external_state_machine_request(|_| Box::pin(async {}));
+        let result = TypeConfig::timeout(BACKPRESSURE_TIMEOUT, probe).await;
+        let full = result.is_err();
+        assert!(full, "both command slots stay occupied");
+        (write, observed_rx)
     };
 
     tracing::info!(
         log_index,
-        "--- queue a snapshot build whose send must wait for command-channel room"
+        "--- hold RaftCore in a purge and queue a state read, a snapshot request, and another state read behind it"
     );
-    n0.trigger().snapshot().await?;
-    let read = n0.with_raft_state(|state| state.local_committed().cloned());
-    let mut read = Box::pin(read);
-    let status = futures::poll!(read.as_mut());
-    let pending = status.is_pending();
-    assert!(pending, "the core remains inside the purge");
+    let purge_gate = sm.block.pause(BlockOperation::PurgeLog);
+    let (before_snapshot, mut after_snapshot) = {
+        n0.trigger().purge_log(first_snapshot.index()).await?;
+        TypeConfig::timeout(WAIT_TIMEOUT, purge_gate.entered()).await?;
+        let mut before = Box::pin(n0.with_raft_state(|state| state.local_committed().cloned()));
+        let status = futures::poll!(before.as_mut());
+        let pending = status.is_pending();
+        assert!(pending, "the core remains inside the purge");
+        n0.trigger().snapshot().await?;
+        let mut after = Box::pin(n0.with_raft_state(|state| state.local_committed().cloned()));
+        let status = futures::poll!(after.as_mut());
+        let pending = status.is_pending();
+        assert!(pending, "the core remains inside the purge");
+        (before, after)
+    };
 
     tracing::info!(
         log_index,
-        "--- release the core; receiving notifications must unblock the snapshot send"
+        "--- release the purge: its completion notification fills the notification channel, then the snapshot send waits for command-channel room"
     );
     {
         purge_gate.release();
+        let committed = TypeConfig::timeout(WAIT_TIMEOUT, before_snapshot).await??;
+        let expected = Some(log_id(1, 0, log_index));
+        assert_eq!(expected, committed);
+        let result = TypeConfig::timeout(BACKPRESSURE_TIMEOUT, after_snapshot.as_mut()).await;
+        let blocked = result.is_err();
+        assert!(blocked, "the core waits to send the snapshot command");
+        let status = futures::poll!(&mut observed);
+        let pending = status.is_pending();
+        assert!(pending, "the apply still waits for the state machine");
+    }
+
+    tracing::info!(
+        log_index,
+        "--- release the state machine; the apply reports only once the waiting send receives the purge notification"
+    );
+    {
+        sm_gate.release();
+        let snapshot = TypeConfig::timeout(WAIT_TIMEOUT, build).await???;
+        let held = snapshot.meta.last_log_id;
+        assert_eq!(
+            Some(first_snapshot),
+            held,
+            "the build held the state machine before the apply"
+        );
         let expected = log_id(1, 0, log_index);
-        let committed = TypeConfig::timeout(WAIT_TIMEOUT, read).await??;
+        let committed = TypeConfig::timeout(WAIT_TIMEOUT, after_snapshot).await??;
         assert_eq!(Some(expected), committed);
         let observed = TypeConfig::timeout(WAIT_TIMEOUT, observed).await??;
         assert_eq!(Some(expected), observed);
+        let responses = write_responses(vec![write]).await?;
+        assert_eq!(vec![(expected, ClientResponse(None))], responses);
         router.wait(&0).snapshot(expected, "second snapshot built").await?;
         router.wait(&0).purged(Some(first_snapshot), "purge completed").await?;
         TypeConfig::timeout(WAIT_TIMEOUT, router.stop_node(0)).await??;
