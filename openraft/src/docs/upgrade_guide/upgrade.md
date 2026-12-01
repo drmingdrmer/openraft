@@ -16,6 +16,16 @@ A commit message starting with these keywords needs attention:
 
 - Fix: bug fix. No modification is required.
 
+## Upgrade from v0.10.2 to v0.10.3
+
+- [`RaftLogStorageExt::blocking_append()`](crate::storage::RaftLogStorageExt::blocking_append)
+  returns [`BlockingAppendError`](crate::storage::BlockingAppendError) instead of
+  `StorageError`. A failed append or flush is its `StorageError` variant; a callback that the
+  storage drops without reporting a result is its `CallbackDropped` variant. Code that passes
+  the error on with `?` into `anyhow::Error` or `Box<dyn Error>` compiles unchanged. A caller
+  that needs a `StorageError` matches the `StorageError` variant and handles `CallbackDropped`
+  on its own.
+
 ## Upgrade from v0.10.1 to v0.10.2
 
 - `RaftLogId::new` and `RaftLogId::to_type` are removed: `RaftLogId` only

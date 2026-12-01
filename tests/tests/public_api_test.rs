@@ -259,6 +259,7 @@ use openraft::rt::Instant as RtInstant;
 // storage module exports
 // =============================================================================
 use openraft::storage::ApplyResponder;
+use openraft::storage::BlockingAppendError;
 use openraft::storage::EntryResponder;
 use openraft::storage::IOFlushed;
 use openraft::storage::LeaderBoundedStreamError;

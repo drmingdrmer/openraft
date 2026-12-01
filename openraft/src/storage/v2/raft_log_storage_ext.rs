@@ -1,9 +1,11 @@
 use openraft_macros::add_async_trait;
+use openraft_macros::since;
 
 use crate::OptionalSend;
 use crate::RaftTypeConfig;
 use crate::StorageError;
 use crate::errors::StorageIOResult;
+use crate::storage::BlockingAppendError;
 use crate::storage::IOFlushed;
 use crate::storage::RaftLogStorage;
 use crate::type_config::TypeConfigExt;
@@ -15,10 +17,23 @@ use crate::type_config::TypeConfigExt;
 pub trait RaftLogStorageExt<C>: RaftLogStorage<C>
 where C: RaftTypeConfig
 {
-    /// Blocking mode appends log entries to the storage.
+    /// Appends log entries and waits until the storage reports whether they are flushed.
     ///
-    /// It blocks until the callback is called by the underlying storage implementation.
-    async fn blocking_append<I>(&mut self, entries: I) -> Result<(), StorageError<C>>
+    /// It calls [`RaftLogStorage::append()`] with an [`IOFlushed`] callback, then waits until the
+    /// storage reports the result through the callback, which may happen before or after
+    /// `append()` returns.
+    ///
+    /// # Errors
+    ///
+    /// - [`BlockingAppendError::StorageError`] if `append()` returns an error, or the storage
+    ///   reports one through the callback.
+    /// - [`BlockingAppendError::CallbackDropped`] if the storage drops the callback without
+    ///   reporting a result. Whether the entries are persisted is then unknown.
+    #[since(
+        version = "0.10.3",
+        change = "returns `BlockingAppendError`, which tells a dropped callback apart from a storage error"
+    )]
+    async fn blocking_append<I>(&mut self, entries: I) -> Result<(), BlockingAppendError<C>>
     where
         I: IntoIterator<Item = C::Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
@@ -30,9 +45,10 @@ where C: RaftTypeConfig
         let callback = IOFlushed::<C>::signal(tx);
         self.append(entries, callback).await.sto_write_logs()?;
 
-        let result = rx.await.map_err(|_e| StorageError::write_logs(C::err_from_string("callback channel closed")))?;
+        let result = rx.await.map_err(|_e| BlockingAppendError::CallbackDropped)?;
 
-        result.map_err(|e| StorageError::write_logs(C::err_from_error(&e)))
+        result.map_err(|e| StorageError::write_logs(C::err_from_error(&e)))?;
+        Ok(())
     }
 }
 
@@ -42,3 +58,6 @@ where
     C: RaftTypeConfig,
 {
 }
+
+#[cfg(test)]
+mod raft_log_storage_ext_test;

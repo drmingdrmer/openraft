@@ -45,6 +45,7 @@ pub use self::snapshot::Snapshot;
 pub use self::snapshot_meta::SnapshotMeta;
 pub use self::snapshot_signature::SnapshotSignature;
 pub use self::v2::ApplyResponder;
+pub use self::v2::BlockingAppendError;
 pub use self::v2::EntryResponder;
 pub use self::v2::LeaderBoundedStreamError;
 pub use self::v2::LeaderBoundedStreamResult;
