@@ -7,8 +7,28 @@ leadership.
 **Solution**: Use [`Raft::on_leader_change()`][] to register callbacks that
 are invoked when this node becomes or stops being the leader.
 
-```rust,ignore
-let service_handle = Arc::new(Mutex::new(None));
+```rust,no_run
+use std::sync::Arc;
+use std::sync::Mutex;
+# use openraft::Raft;
+# use openraft::RaftTypeConfig;
+# use openraft::storage::RaftStateMachine;
+#
+# struct CronService;
+# impl CronService {
+#     async fn shutdown(self) {}
+# }
+# async fn start_cron_service() -> CronService { CronService }
+#
+# async fn example<C, SM>(raft: &Raft<C, SM>)
+# where
+#     C: RaftTypeConfig,
+#     SM: RaftStateMachine<C>,
+# {
+
+// Each statement below drops its `MutexGuard` before the next `await`:
+// a callback's future must be `Send`, and the guard is not.
+let service_handle: Arc<Mutex<Option<CronService>>> = Arc::new(Mutex::new(None));
 let service_for_start = service_handle.clone();
 let service_for_stop = service_handle.clone();
 
@@ -17,9 +37,12 @@ let mut watch_handle = raft.on_leader_change(
     move |_leader_id| {
         let service_handle = service_for_start.clone();
         async move {
-            let mut handle = service_handle.lock().unwrap();
-            if handle.is_none() {
-                *handle = Some(start_cron_service().await);
+            // The watch runs one callback at a time, so no other callback
+            // fills the slot while the service starts.
+            let running = service_handle.lock().unwrap().is_some();
+            if !running {
+                let service = start_cron_service().await;
+                *service_handle.lock().unwrap() = Some(service);
             }
         }
     },
@@ -27,8 +50,8 @@ let mut watch_handle = raft.on_leader_change(
     move |_old_leader_id| {
         let service_handle = service_for_stop.clone();
         async move {
-            let mut handle = service_handle.lock().unwrap();
-            if let Some(h) = handle.take() {
+            let service = service_handle.lock().unwrap().take();
+            if let Some(h) = service {
                 h.shutdown().await;
             }
         }
@@ -37,12 +60,12 @@ let mut watch_handle = raft.on_leader_change(
 
 // Later, when shutting down: `close()` waits for a running callback to
 // return, but does not call `stop`, so shut down a service that still runs.
-// Take it out first, so that the lock is released before the `await`.
 watch_handle.close().await;
 let remaining = service_handle.lock().unwrap().take();
 if let Some(h) = remaining {
     h.shutdown().await;
 }
+# }
 ```
 
 For more fine-grained control over all leader changes in the cluster (not just
@@ -77,7 +100,9 @@ this node), use [`Raft::on_cluster_leader_change()`][] instead.
 - **Idempotent operations**: Ensure your start/stop logic is idempotent.
 
 - **Async callbacks**: The future that a callback returns is awaited before the
-  watch reads the metrics again.
+  watch reads the metrics again. Unless the `single-threaded` feature is
+  enabled, the future must be `Send`, so it cannot hold a
+  `std::sync::MutexGuard` across an `await`.
 
 [`Raft::on_leader_change()`]: `crate::Raft::on_leader_change`
 [`Raft::on_cluster_leader_change()`]: `crate::Raft::on_cluster_leader_change`
