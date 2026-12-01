@@ -17,11 +17,13 @@ use crate::RaftSnapshotBuilder;
 use crate::RaftTypeConfig;
 use crate::StorageError;
 use crate::entry::RaftEntry;
+use crate::errors::LeaderChanged;
 use crate::membership::StoredMembership;
 use crate::raft_state::LogStateReader;
 use crate::raft_state::RaftState;
 use crate::raft_state::io_state::io_id::IOId;
 use crate::storage::IOFlushed;
+use crate::storage::LeaderBoundedStreamError;
 use crate::storage::LogState;
 use crate::storage::RaftLogReaderExt;
 use crate::storage::RaftLogStorage;
@@ -1208,12 +1210,13 @@ where
             let wrong_vote = VoteOf::<C>::from_term_node_id(1u64.into(), 99u64.into());
             let wrong_leader = wrong_vote.leader_id().clone();
             let mut reader = store.get_log_reader().await;
-            let stream = reader.leader_bounded_stream(wrong_leader, 3..7).await;
+            let stream = reader.leader_bounded_stream(wrong_leader.clone(), 3..7).await;
             let entries: Vec<_> = stream.collect().await;
 
-            // Should return a single error
-            assert_eq!(entries.len(), 1);
-            assert!(entries[0].is_err(), "expected Err, got {:?}", entries[0]);
+            let [Err(LeaderBoundedStreamError::LeaderChanged(actual))] = entries.as_slice() else {
+                panic!("expected one LeaderChanged error, got: {entries:?}");
+            };
+            assert_eq!(&LeaderChanged::new(wrong_leader, Some(vote.clone())), actual);
         }
 
         tracing::info!("--- test vote mismatch: wrong term");
@@ -1221,12 +1224,13 @@ where
             let wrong_vote = VoteOf::<C>::from_term_node_id(2u64.into(), NODE_ID.into());
             let wrong_leader = wrong_vote.leader_id().clone();
             let mut reader = store.get_log_reader().await;
-            let stream = reader.leader_bounded_stream(wrong_leader, 3..7).await;
+            let stream = reader.leader_bounded_stream(wrong_leader.clone(), 3..7).await;
             let entries: Vec<_> = stream.collect().await;
 
-            // Should return a single error
-            assert_eq!(entries.len(), 1);
-            assert!(entries[0].is_err(), "expected Err, got {:?}", entries[0]);
+            let [Err(LeaderBoundedStreamError::LeaderChanged(actual))] = entries.as_slice() else {
+                panic!("expected one LeaderChanged error, got: {entries:?}");
+            };
+            assert_eq!(&LeaderChanged::new(wrong_leader, Some(vote.clone())), actual);
         }
 
         Ok(())
