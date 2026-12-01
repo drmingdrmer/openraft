@@ -339,8 +339,15 @@ where
         if let Some(local) = local
             && local != snap_last_log_id
         {
-            // Conflict, delete all non-committed logs.
-            self.truncate_logs(self.state.local_committed().next_index());
+            // Conflict: delete every log that is not known to be committed. The committed
+            // membership entry is known to be committed even when it is after the local committed
+            // log ID: a later membership entry proves it, such as in the log a restarted node
+            // reads back.
+            let committed_next = std::cmp::max(
+                self.state.local_committed().next_index(),
+                self.state.membership_state.committed().log_id().next_index(),
+            );
+            self.truncate_logs(committed_next);
         }
 
         let log_io_id = LogIOId::new(self.leader_vote.to_committed(), Some(snap_last_log_id.clone()));
