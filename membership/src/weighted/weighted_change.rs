@@ -21,12 +21,19 @@ use crate::errors::InvalidWeights;
 /// `node_change.remove_nodes`, then sets `node_change.roles`. It derives the read weight from the
 /// new total weight.
 ///
-/// The voters of the result are the IDs of its weights. A change keeps the weights and the write
-/// weight unless it sets them, and the roles that the last config sets for the nodes that remain.
-/// When new weights sum to less than the write weight, the change must also set a smaller write
-/// weight. A weight of 0, weights that sum to more than `u64::MAX`, or a write weight outside
-/// `1..=total_weight` make `apply()` return [`MembershipError::UserDefined`]. A voter without a
-/// node makes `apply()` return [`MembershipError::NodeNotFound`].
+/// The voters of each config of the result are the IDs of its weights. A change keeps the weights
+/// and the write weight unless it sets them, and the roles that the last config sets for the nodes
+/// that remain. When new weights sum to less than the write weight, the change must also set a
+/// smaller write weight. A weight of 0, weights that sum to more than `u64::MAX`, or a write weight
+/// outside `1..=total_weight` make `apply()` return [`MembershipError::UserDefined`]. A voter
+/// without a node makes `apply()` return [`MembershipError::NodeNotFound`].
+///
+/// A change that sets the weights or the write weight gives the result one config, built from the
+/// last config and every node that the membership knows. A change that sets neither, such as the
+/// one from [`add_learner()`](RaftMembershipEditOps::add_learner), keeps every config of a joint
+/// membership with its rules, so it demotes no voter and `retain` has no effect. It adds each new
+/// node to the last config, removes each node of `node_change.remove_nodes` from every config, and
+/// sets `node_change.roles` in the last config, which must hold each node that they name.
 ///
 /// A change of the weights or of the write weight goes through a joint config, as
 /// [`WeightedMembership`] explains.
@@ -79,6 +86,10 @@ use crate::errors::InvalidWeights;
 /// [`MembershipError::UserDefined`]: openraft::errors::MembershipError::UserDefined
 /// [`MembershipError::NodeNotFound`]: openraft::errors::MembershipError::NodeNotFound
 /// [`MembershipError::WriteVoterWithoutReceiveLogs`]: openraft::errors::MembershipError::WriteVoterWithoutReceiveLogs
+#[since(
+    version = "0.10.3",
+    change = "a change that sets neither the weights nor the write weight keeps every config of a joint membership"
+)]
 #[since(version = "0.10.0")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WeightedChange<NID, N>
@@ -165,7 +176,7 @@ where
     }
 }
 
-/// `add_learner()` adds one node and keeps the weights and the write weight.
+/// `add_learner()` adds one node and keeps every config with its weights and write weight.
 impl<NID, N> RaftMembershipEdit<WeightedMembership<NID, N>> for WeightedChange<NID, N>
 where
     NID: NodeId,
@@ -183,6 +194,16 @@ where
         let Some(last) = membership.parts.last() else {
             return Err(EmptyMembership {}.into());
         };
+
+        // A change that sets neither rule, such as the one from `add_learner()`, keeps every
+        // config. Building one config from the last would drop the earlier configs of a joint
+        // membership and demote their voters.
+        let sets_rules = self.weights.is_some() || self.write_weight.is_some();
+        if !sets_rules {
+            let target = membership.keep_configs(self.node_change)?;
+            tracing::debug!("target membership: {}", target);
+            return Ok(target);
+        }
 
         let last_rule = last.write();
         let weights = match self.weights {
