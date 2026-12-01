@@ -20,8 +20,8 @@ where C: RaftTypeConfig
 
     /// The entries of the range, read before the batch is applied.
     ///
-    /// Read errors are kept as items, so that they reach `apply()` at the same position as when
-    /// the entries are streamed.
+    /// A read error is kept as the last item, so that it reaches `apply()` after the entries read
+    /// before it, at the same position as when the entries are streamed.
     pub(crate) entries: Vec<Result<EntryOf<C>, io::Error>>,
 }
 

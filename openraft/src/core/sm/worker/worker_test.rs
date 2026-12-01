@@ -9,7 +9,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::Stream;
-use futures_util::TryStreamExt;
+use futures_util::StreamExt;
+use futures_util::future;
+use futures_util::future::Either;
+use futures_util::stream;
 
 use crate::OptionalSend;
 use crate::RaftLogReader;
@@ -95,17 +98,23 @@ impl Gates {
 /// the calls ran and the entries arrived.
 type Applied = Arc<Mutex<Vec<Vec<LogIdOf<UTConfig>>>>>;
 
+/// For each `apply()` call whose stream yielded an error, the log ids of the entries it consumed
+/// before the error, and the error's message.
+type Failed = Arc<Mutex<Vec<(Vec<LogIdOf<UTConfig>>, String)>>>;
+
 /// Records `apply [first,last]` once `apply()` has consumed its entries, and `done [first,last]`
 /// when it returns; `ExternalFunc` commands record `func`.
 ///
 /// Each `apply()` call also appends the log id of every entry it consumed to `applied`. The `n`th
 /// list belongs to the `n`th `apply` event, so the events place each list relative to barriers.
+/// A call whose stream yields an error records no event and appends to `failed` instead.
 ///
 /// An `apply()` with an `apply` gate on its first index waits for the gate before it returns.
 #[derive(Clone, Default)]
 struct RecordingStateMachine {
     events: Events,
     applied: Applied,
+    failed: Failed,
     gates: Gates,
 }
 
@@ -120,7 +129,15 @@ impl RaftStateMachine<UTConfig> for RecordingStateMachine {
     async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
     where Strm: Stream<Item = Result<EntryResponder<UTConfig>, io::Error>> + Unpin + OptionalSend {
         let mut log_ids = Vec::new();
-        while let Some((entry, responder)) = entries.try_next().await? {
+        while let Some(item) = entries.next().await {
+            let (entry, responder) = match item {
+                Ok(item) => item,
+                Err(error) => {
+                    let failure = (log_ids, error.to_string());
+                    self.failed.lock().unwrap().push(failure);
+                    return Err(error);
+                }
+            };
             log_ids.push(entry.log_id());
             if let Some(responder) = responder {
                 responder.send(());
@@ -177,6 +194,64 @@ impl RaftLogReader<UTConfig> for BlankLogReader {
         self.gates.pass("read", start).await?;
         let entries = (start..end).map(|index| EntryOf::<UTConfig>::new_blank(log_id(1, 0, index)));
         Ok(entries.collect())
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<<UTConfig as RaftTypeConfig>::Vote>, io::Error> {
+        Ok(None)
+    }
+}
+
+/// Streams a blank entry of term 1 for every index in the requested range and records each read
+/// as `read [first,last]`, as `BlankLogReader` does, except at index `fault`.
+///
+/// In place of the entry at `fault`, the stream yields an error, then a tail that records
+/// `poll tail` when polled and ends only once the `tail` gate on `fault` is released.
+struct FailingStreamReader {
+    events: Events,
+    gates: Gates,
+    fault: u64,
+}
+
+impl RaftLogReader<UTConfig> for FailingStreamReader {
+    async fn try_get_log_entries<RB>(&mut self, _range: RB) -> Result<Vec<EntryOf<UTConfig>>, io::Error>
+    where RB: RangeBounds<u64> + Clone + std::fmt::Debug + OptionalSend {
+        unreachable!("the worker reads committed entries through entries_stream()")
+    }
+
+    async fn entries_stream<RB>(
+        &mut self,
+        range: RB,
+    ) -> impl Stream<Item = Result<EntryOf<UTConfig>, io::Error>> + OptionalSend
+    where
+        RB: RangeBounds<u64> + Clone + std::fmt::Debug + OptionalSend,
+    {
+        let Bound::Included(&start) = range.start_bound() else {
+            unreachable!("the worker reads from an included start");
+        };
+        let Bound::Excluded(&end) = range.end_bound() else {
+            unreachable!("the worker reads up to an excluded end");
+        };
+        let event = format!("read [{},{}]", start, end - 1);
+        self.events.lock().unwrap().push(event);
+
+        let fault = self.fault;
+        let failing = (start..end).contains(&fault);
+        let ready_end = if failing { fault } else { end };
+        let blank = |index| Ok(EntryOf::<UTConfig>::new_blank(log_id(1, 0, index)));
+        let mut items: Vec<_> = (start..ready_end).map(blank).collect();
+        if !failing {
+            return Either::Left(stream::iter(items));
+        }
+        let error = io::Error::other(format!("injected stream {fault} failure"));
+        items.push(Err(error));
+        let events = self.events.clone();
+        let gates = self.gates.clone();
+        let tail = stream::once(async move {
+            events.lock().unwrap().push("poll tail".to_string());
+            let _released = gates.pass("tail", fault).await;
+        });
+        let tail = tail.filter_map(|()| future::ready(None));
+        Either::Right(stream::iter(items).chain(tail))
     }
 
     async fn read_vote(&mut self) -> Result<Option<<UTConfig as RaftTypeConfig>::Vote>, io::Error> {
@@ -639,6 +714,90 @@ async fn next_read_error_follows_apply_success_async() -> anyhow::Result<()> {
         let got = events.lock().unwrap().clone();
         let want = vec!["read [1,1]", "apply [1,1]", "read [2,2]", "done [1,1]"];
         assert_eq!(want, got);
+    }
+    Ok(())
+}
+
+/// An error that a log stream yields before it ends reaches `apply()` without waiting for the
+/// rest of the stream, behind the earlier apply's success. The worker never polls the stream's
+/// tail, reads no later batch, and runs no later command.
+#[test]
+fn stream_error_applies_before_stream_ends() -> anyhow::Result<()> {
+    UTConfig::<()>::run(stream_error_applies_before_stream_ends_async())
+}
+
+async fn stream_error_applies_before_stream_ends_async() -> anyhow::Result<()> {
+    let sm = RecordingStateMachine::default();
+    let events = sm.events.clone();
+    let applied = sm.applied.clone();
+    let failed = sm.failed.clone();
+    let gates = sm.gates.clone();
+    let (cmd_tx, cmd_rx) = UTConfig::<()>::mpsc(1);
+    let (resp_tx, mut resp_rx) = UTConfig::<()>::mpsc(16);
+    let apply_1 = gates.gate("apply", 1);
+    let tail_3 = gates.gate("tail", 3);
+    let _handle = {
+        let log_reader = FailingStreamReader {
+            events: events.clone(),
+            gates: gates.clone(),
+            fault: 3,
+        };
+        let cmd_rx = CommandReceiver::new(cmd_rx, false);
+        let span = tracing::Span::none();
+        Worker::spawn(0, sm, log_reader, resp_tx, (cmd_tx.clone(), cmd_rx), span)
+    };
+
+    tracing::info!("--- hold apply [1,1]; read [2,3] streams entry 2, an error for entry 3, then a held tail");
+    {
+        let (cmd, _rx) = apply_cmd(1, 1);
+        let sent = cmd_tx.send(cmd).await;
+        assert!(sent.is_ok(), "the worker is running");
+        wait_event(&events, "apply [1,1]").await;
+        let (cmd, _rx) = apply_cmd(2, 3);
+        let sent = cmd_tx.send(cmd).await;
+        assert!(sent.is_ok(), "the worker is running");
+        wait_event(&events, "read [2,3]").await;
+    }
+
+    tracing::info!("--- queue apply [4,4], then a function; the function fits the only slot once intake takes [4,4]");
+    {
+        let (cmd, _rx) = apply_cmd(4, 4);
+        let sent = cmd_tx.send(cmd).await;
+        assert!(sent.is_ok(), "the worker is running");
+        let send = cmd_tx.send(record_func("func"));
+        let sent = UTConfig::<()>::timeout(WAIT_TIMEOUT, send).await?;
+        assert!(sent.is_ok(), "intake takes apply [4,4] from the only command slot");
+    }
+
+    tracing::info!("--- release apply [1,1]: its success precedes the error of entry 3, while the tail stays held");
+    {
+        drop(apply_1);
+        let first = UTConfig::<()>::timeout(WAIT_TIMEOUT, recv_applied(&mut resp_rx)).await??;
+        assert_eq!((1, 2, log_id(1, 0, 1)), first);
+        let result = UTConfig::<()>::timeout(WAIT_TIMEOUT, recv_applied(&mut resp_rx)).await?;
+        let error = result.expect_err("the failed read reaches its apply");
+        let error = error.downcast::<StorageError<UTConfig>>()?;
+        let source = io::Error::other("injected stream 3 failure");
+        let source = UTConfig::<()>::err_from_error(&source);
+        let expected = StorageError::apply(log_id(1, 0, 3), source);
+        assert_eq!(expected, error);
+    }
+
+    tracing::info!("--- the worker stops without polling the tail, reading [4,4], or running the function");
+    {
+        let next = UTConfig::<()>::timeout(WAIT_TIMEOUT, resp_rx.recv()).await?;
+        let closed = next.is_none();
+        assert!(closed, "the failed batch sends no success notification");
+        let got = event_snapshot(&events);
+        let want = vec!["read [1,1]", "apply [1,1]", "read [2,3]", "done [1,1]"];
+        assert_eq!(want, got);
+        let got = applied_snapshot(&applied);
+        let want = vec![log_ids(1, 1)];
+        assert_eq!(want, got);
+        let got = failed.lock().unwrap().clone();
+        let want = vec![(log_ids(2, 2), "injected stream 3 failure".to_string())];
+        assert_eq!(want, got);
+        drop(tail_3);
     }
     Ok(())
 }
