@@ -152,6 +152,41 @@ where
         Ok(target)
     }
 
+    /// Returns this membership with every config and its rules kept, applying the node edits in
+    /// `change`. No voter becomes a learner, so no retention policy applies.
+    ///
+    /// A node of `change.add_nodes` that is not active joins the last config without a set role.
+    /// An active node keeps its metadata and its roles, also an earlier voter that the last config
+    /// lacks. A node of `change.remove_nodes` leaves every config, which fails with
+    /// [`NodeNotFound`] for a voter of any config. Then `change.roles` sets roles in the last
+    /// config, as [`with_roles()`](Self::with_roles) does.
+    ///
+    /// The edits that call it return an error for a membership without a config first: such a
+    /// membership has no config for a new node.
+    pub(crate) fn keep_configs(&self, change: NodeChange<Q::Id, N>) -> Result<Self, NodeNotFound<Q::Id>> {
+        let active: BTreeSet<Q::Id> = self.node_ids().collect();
+        let mut target = self.clone();
+
+        if let Some(last) = target.parts.last_mut() {
+            for (node_id, node) in change.add_nodes {
+                if !active.contains(&node_id) {
+                    last.nodes.insert(node_id, (node, None));
+                }
+            }
+        }
+
+        for config in &mut target.parts {
+            for node_id in &change.remove_nodes {
+                config.nodes.remove(node_id);
+            }
+        }
+        for config in &target.parts {
+            config.ensure_voters_have_nodes()?;
+        }
+
+        target.with_roles(change.roles)
+    }
+
     /// Returns `goal` without the voters of this membership that are learners of `goal`, as
     /// [`NodeRef::is_learner()`] defines them. Such a node leaves every config of `goal`.
     pub(crate) fn drop_voters_demoted_to_learners(&self, mut goal: Self) -> Self {
