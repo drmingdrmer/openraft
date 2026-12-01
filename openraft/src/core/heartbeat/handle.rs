@@ -13,12 +13,15 @@ use crate::core::heartbeat::event::HeartbeatEvent;
 use crate::core::heartbeat::worker::HeartbeatWorker;
 use crate::core::notification::Notification;
 use crate::engine::TargetProgress;
+use crate::engine::quorum_loss_probe::QuorumLossProbe;
 use crate::progress::stream_id::StreamId;
 use crate::type_config::TypeConfigExt;
 use crate::type_config::alias::CancelHandleOf;
 use crate::type_config::alias::CommittedVoteOf;
+use crate::type_config::alias::InstantOf;
 use crate::type_config::alias::JoinHandleOf;
 use crate::type_config::alias::MpscSenderOf;
+use crate::type_config::alias::WatchReceiverOf;
 use crate::type_config::alias::WatchSenderOf;
 
 /// Handle for a single heartbeat worker task.
@@ -57,16 +60,25 @@ where C: RaftTypeConfig
     pub(crate) config: Arc<Config>,
 
     pub(crate) workers: BTreeMap<C::NodeId, WorkerHandle<C>>,
+
+    /// The quiet periods the Leader keeps after losing its quorum. Each new worker gets a clone of
+    /// this receiver.
+    quorum_loss_probe_rx: WatchReceiverOf<C, Option<QuorumLossProbe<InstantOf<C>>>>,
 }
 
 impl<C> HeartbeatWorkersHandle<C>
 where C: RaftTypeConfig
 {
-    pub(crate) fn new(id: C::NodeId, config: Arc<Config>) -> Self {
+    pub(crate) fn new(
+        id: C::NodeId,
+        config: Arc<Config>,
+        quorum_loss_probe_rx: WatchReceiverOf<C, Option<QuorumLossProbe<InstantOf<C>>>>,
+    ) -> Self {
         Self {
             id,
             config,
             workers: Default::default(),
+            quorum_loss_probe_rx,
         }
     }
 
@@ -119,6 +131,7 @@ where C: RaftTypeConfig
                     leader_vote: leader_vote.clone(),
                     stream_id: prog.progress.data.stream_id,
                     rx,
+                    quorum_loss_probe_rx: self.quorum_loss_probe_rx.clone(),
                     network,
                     target: target.clone(),
                     node: prog.target_node.clone(),

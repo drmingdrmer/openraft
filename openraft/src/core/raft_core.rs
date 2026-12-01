@@ -301,8 +301,8 @@ where
     /// The watch channels that broadcast local IO progress to storage callbacks and replication.
     pub(crate) io_broadcast: IoBroadcast<C>,
 
-    /// Publishes the Leader's quorum-loss quiet periods to the replication tasks, which keep them
-    /// as heartbeats do.
+    /// Publishes the Leader's quorum-loss quiet periods to the replication tasks and the heartbeat
+    /// workers, which keep them alike.
     pub(crate) quorum_loss_probe_tx: WatchSenderOf<C, Option<QuorumLossProbe<InstantOf<C>>>>,
 
     /// The watch channels that publish this node's state for observers.

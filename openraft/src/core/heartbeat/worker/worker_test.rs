@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -30,6 +31,7 @@ use crate::base::BoxFuture;
 use crate::base::BoxStream;
 use crate::core::heartbeat::event::HeartbeatEvent;
 use crate::core::notification::Notification;
+use crate::engine::quorum_loss_probe::QuorumLossProbe;
 use crate::engine::testing::UTConfig;
 use crate::engine::testing::UTLeaderId;
 use crate::engine::testing::log_id;
@@ -47,11 +49,13 @@ use crate::raft::AppendResult;
 use crate::replication::response::ReplicationResult;
 use crate::type_config::TypeConfigExt;
 use crate::type_config::alias::CommittedVoteOf;
+use crate::type_config::alias::InstantOf;
 use crate::type_config::alias::LogIdOf;
 use crate::type_config::alias::MpscReceiverOf;
 use crate::type_config::alias::MpscSenderOf;
 use crate::type_config::alias::OneshotReceiverOf;
 use crate::type_config::alias::VoteOf;
+use crate::type_config::alias::WatchReceiverOf;
 use crate::type_config::alias::WatchSenderOf;
 use crate::type_config::async_runtime::hook_runtime::HookRuntime;
 use crate::vote::raft_vote::RaftVoteExt;
@@ -60,6 +64,13 @@ type C = UTConfig;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(1);
 const BLOCKED_HEARTBEAT_MS: u64 = 3_600_000;
+
+/// The receiver of a Leader that keeps no quiet periods: quorum-loss probing is disabled.
+fn probing_disabled<CC>() -> WatchReceiverOf<CC, Option<QuorumLossProbe<InstantOf<CC>>>>
+where CC: RaftTypeConfig {
+    let (_probe_tx, probe_rx) = CC::watch_channel(None);
+    probe_rx
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockAt {
@@ -145,6 +156,7 @@ impl Fixture {
                 leader_vote,
                 stream_id: StreamId::new(1),
                 rx,
+                quorum_loss_probe_rx: probing_disabled::<C>(),
                 network,
                 target: 2,
                 node: (),
@@ -364,6 +376,7 @@ async fn run_heartbeat(scripts: Vec<Script>) -> (HeartbeatEvent<C>, Vec<Notifica
         leader_vote: leader_vote(),
         stream_id: StreamId::new(1),
         rx,
+        quorum_loss_probe_rx: probing_disabled::<C>(),
         network: ScriptedNetwork {
             scripts: scripts.into(),
         },
@@ -565,6 +578,7 @@ fn test_higher_vote_waits_for_a_full_notification_channel() {
             leader_vote: leader_vote(),
             stream_id: StreamId::new(1),
             rx,
+            quorum_loss_probe_rx: probing_disabled::<C>(),
             network: ScriptedNetwork {
                 scripts: VecDeque::from([script]),
             },
@@ -698,6 +712,7 @@ fn test_only_the_first_failure_in_a_row_warns() {
                 leader_vote: leader_vote(),
                 stream_id: StreamId::new(1),
                 rx,
+                quorum_loss_probe_rx: probing_disabled::<C>(),
                 network: ScriptedNetwork { scripts },
                 target: 2,
                 node: (),
@@ -856,6 +871,7 @@ fn test_a_heartbeat_without_a_reply_in_time_stays_in_flight() {
                 leader_vote: leader_vote(),
                 stream_id: StreamId::new(1),
                 rx,
+                quorum_loss_probe_rx: probing_disabled::<C>(),
                 network,
                 target: 2,
                 node: (),
@@ -963,6 +979,7 @@ fn test_a_stopped_worker_lets_its_heartbeat_end() {
             leader_vote: leader_vote(),
             stream_id: StreamId::new(1),
             rx,
+            quorum_loss_probe_rx: probing_disabled::<C>(),
             network,
             target: 2,
             node: (),
@@ -999,6 +1016,152 @@ fn test_a_stopped_worker_lets_its_heartbeat_end() {
                 !cut_short.load(Ordering::Relaxed),
                 "heartbeat 1 is not dropped before its reply"
             );
+            let reported = rx_notification.recv().await;
+            assert!(reported.is_none(), "a stopped worker reports nothing");
+        }
+    });
+}
+
+/// Runs `body` on a current-thread runtime whose clock moves only when every task waits for a
+/// timer, so that a test decides when a quiet period ends.
+fn run_paused<F>(body: F)
+where F: Future<Output = ()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+    // `C::spawn()` uses `spawn_local()` with the `single-threaded` feature.
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        tokio::time::timeout(Duration::from_secs(60), body).await.expect("the test body hung")
+    });
+}
+
+/// How late a timer of the paused clock may fire.
+const TIMER_SLACK: Duration = Duration::from_millis(10);
+
+/// An event that waits in the channel, behind the heartbeat in flight, until a quiet period has
+/// started, is held back until the period ends, or until a quorum acknowledgement ends it early.
+/// A stop of the worker ends the wait at once.
+///
+/// The lease lasts 100 ms after the last quorum acknowledgement, and quiet and send periods of
+/// 1000 ms alternate after it, starting with a quiet one.
+#[test]
+fn test_a_heartbeat_is_held_back_in_a_quiet_period() {
+    run_paused(async {
+        let ms = Duration::from_millis;
+        let start = C::now();
+        let at = |t: u64| start + ms(t);
+        let acked_at = |quorum_acked_at| QuorumLossProbe {
+            quorum_acked_at,
+            leader_lease: ms(100),
+            interval: ms(1_000),
+        };
+
+        // Heartbeat 1 waits for its gate, and the target answers each later one at once.
+        let (open_first, first_gate) = C::oneshot();
+        let mut gates = VecDeque::from([first_gate]);
+        for _ in 2..=4 {
+            let (open, gate) = C::oneshot();
+            open.send(()).unwrap();
+            gates.push_back(gate);
+        }
+        let sent_indexes = Arc::new(Mutex::new(Vec::new()));
+        let network = GatedNetwork {
+            gates,
+            sent: sent_indexes.clone(),
+            cut_short: Arc::new(AtomicBool::new(false)),
+        };
+        let sent = || sent_indexes.lock().unwrap().clone();
+
+        let (tx_notification, mut rx_notification) = C::mpsc(16);
+        let (event_tx, rx) = C::watch_channel(None);
+        let (probe_tx, quorum_loss_probe_rx) = C::watch_channel(Some(acked_at(start)));
+        // No heartbeat deadline passes in this test.
+        let config = Config {
+            heartbeat_interval: BLOCKED_HEARTBEAT_MS,
+            ..Config::default()
+        };
+        let worker = HeartbeatWorker {
+            id: 1,
+            leader_vote: leader_vote(),
+            stream_id: StreamId::new(1),
+            rx,
+            quorum_loss_probe_rx,
+            network,
+            target: 2,
+            node: (),
+            config: Arc::new(config),
+            tx_notification,
+        };
+        let (cancel, worker) = worker.run();
+        let worker = C::spawn(worker);
+
+        let event = |index| HeartbeatEvent {
+            time: SendStamp::new(C::now(), index),
+            matching: Some(log_id(1, 1, index)),
+            cluster_committed: None,
+        };
+
+        tracing::info!("--- heartbeat 1 goes out at 0 ms, within the lease, and event 2 arrives while it is in flight");
+        let (first, second) = {
+            let first = event(1);
+            event_tx.send(Some(first.clone())).unwrap();
+            C::sleep_until(at(50)).await;
+            let second = event(2);
+            event_tx.send(Some(second.clone())).unwrap();
+            assert_eq!(vec![1], sent());
+            (first, second)
+        };
+
+        tracing::info!("--- heartbeat 1 ends at 150 ms, and event 2 waits out the quiet period [100 ms, 1100 ms)");
+        {
+            C::sleep_until(at(150)).await;
+            open_first.send(()).unwrap();
+            let progress = rx_notification.recv().await.unwrap();
+            assert_progress(&progress, &first);
+
+            C::sleep_until(at(1_099)).await;
+            assert_eq!(vec![1], sent(), "no heartbeat goes out in the quiet period");
+        }
+
+        tracing::info!("--- the send period starts at 1100 ms, and heartbeat 2 goes out");
+        {
+            let progress = rx_notification.recv().await.unwrap();
+            assert_progress(&progress, &second);
+            assert_eq!(vec![1, 2], sent());
+            let sent_at = C::now() - start;
+            assert!(sent_at < ms(1_100) + TIMER_SLACK, "sent at {sent_at:?}");
+        }
+
+        tracing::info!("--- event 3 arrives at 2200 ms, in the quiet period [2100 ms, 3100 ms)");
+        let third = {
+            C::sleep_until(at(2_200)).await;
+            let third = event(3);
+            event_tx.send(Some(third.clone())).unwrap();
+            C::sleep_until(at(2_300)).await;
+            assert_eq!(vec![1, 2], sent(), "event 3 waits in the quiet period");
+            third
+        };
+
+        tracing::info!("--- a quorum acknowledgement at 2300 ms ends the quiet period, and heartbeat 3 goes out");
+        {
+            probe_tx.send(Some(acked_at(C::now()))).unwrap();
+            let progress = rx_notification.recv().await.unwrap();
+            assert_progress(&progress, &third);
+            assert_eq!(vec![1, 2, 3], sent());
+            let sent_at = C::now() - start;
+            assert!(sent_at < ms(2_300) + TIMER_SLACK, "sent at {sent_at:?}");
+        }
+
+        tracing::info!("--- event 4 arrives at 2500 ms, in the quiet period [2400 ms, 3400 ms), and the worker stops");
+        {
+            C::sleep_until(at(2_500)).await;
+            event_tx.send(Some(event(4))).unwrap();
+            C::sleep_until(at(2_600)).await;
+            assert_eq!(vec![1, 2, 3], sent(), "event 4 waits in the quiet period");
+
+            drop(cancel);
+            let stopped = C::timeout(TIMER_SLACK, worker).await;
+            stopped.expect("a stop ends the wait at once").unwrap();
+            assert_eq!(vec![1, 2, 3], sent(), "a stopped worker sends no held-back heartbeat");
             let reported = rx_notification.recv().await;
             assert!(reported.is_none(), "a stopped worker reports nothing");
         }
@@ -1120,6 +1283,7 @@ fn test_event_sent_before_the_read_is_sent_once() {
             leader_vote: Vote::<UTLeaderId>::new(1, 1).to_committed(),
             stream_id: StreamId::new(1),
             rx,
+            quorum_loss_probe_rx: probing_disabled::<HookConfig>(),
             network: RecordingNetwork { sent: sent.clone() },
             target: 2,
             node: (),

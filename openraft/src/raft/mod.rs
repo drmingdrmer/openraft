@@ -91,6 +91,7 @@ use crate::async_runtime::Select2;
 use crate::async_runtime::mpsc::BatchingReceiver;
 use crate::async_runtime::mpsc::MpscSender;
 use crate::async_runtime::watch::WatchReceiver;
+use crate::async_runtime::watch::WatchSender;
 use crate::base::BoxFuture;
 use crate::base::BoxOnce;
 use crate::base::BoxStream;
@@ -719,7 +720,11 @@ where
                     replications: Default::default(),
                     lingering_replications: Default::default(),
 
-                    heartbeat_handle: HeartbeatWorkersHandle::new(id.clone(), config.clone()),
+                    heartbeat_handle: HeartbeatWorkersHandle::new(
+                        id.clone(),
+                        config.clone(),
+                        quorum_loss_probe_tx.subscribe(),
+                    ),
                     tx_api: tx_api.clone(),
                     rx_api: BatchingReceiver::new(
                         rx_api,

@@ -8,12 +8,14 @@ use futures_util::FutureExt;
 use crate::Config;
 use crate::OptionalSend;
 use crate::RaftTypeConfig;
+use crate::async_runtime::watch::RecvError;
 use crate::async_runtime::watch::WatchReceiver;
 use crate::core::heartbeat::errors::RaftCoreClosed;
 use crate::core::heartbeat::event::HeartbeatEvent;
 use crate::core::heartbeat::failure_log::FailureLog;
 use crate::core::heartbeat::heartbeat_send::HeartbeatSend;
 use crate::core::notification::Notification;
+use crate::engine::quorum_loss_probe::QuorumLossProbe;
 use crate::network::NetStreamAppend;
 use crate::progress::stream_id::StreamId;
 use crate::raft::AppendError;
@@ -23,6 +25,7 @@ use crate::replication::response::ReplicationResult;
 use crate::type_config::TypeConfigExt;
 use crate::type_config::alias::CancelHandleOf;
 use crate::type_config::alias::CommittedVoteOf;
+use crate::type_config::alias::InstantOf;
 use crate::type_config::alias::MpscSenderOf;
 use crate::type_config::alias::WatchReceiverOf;
 use crate::type_config::async_runtime::mpsc::MpscSender;
@@ -30,7 +33,8 @@ use crate::type_config::async_runtime::mpsc::MpscSender;
 /// A dedicated worker sending heartbeat to a specific follower.
 ///
 /// It keeps at most one heartbeat in flight, and sends the next one only once the last one has
-/// ended, even after its deadline: see `HeartbeatSend::send()`.
+/// ended, even after its deadline: see `HeartbeatSend::send()`. It sends none in a quiet period of
+/// a Leader that has lost its quorum, see [`QuorumLossProbe`].
 pub struct HeartbeatWorker<C, N>
 where
     C: RaftTypeConfig,
@@ -46,6 +50,9 @@ where
 
     /// The receiver will be changed when a new heartbeat is needed to be sent.
     pub(crate) rx: WatchReceiverOf<C, Option<HeartbeatEvent<C>>>,
+
+    /// The quiet periods the Leader keeps after losing its quorum, published by `RaftCore`.
+    pub(crate) quorum_loss_probe_rx: WatchReceiverOf<C, Option<QuorumLossProbe<InstantOf<C>>>>,
 
     pub(crate) network: N,
 
@@ -79,10 +86,11 @@ where
 {
     /// Returns a cancel handle and the future of the worker, which ends when the worker stops.
     ///
-    /// Dropping the handle stops the worker at once while it waits for an event or for room in
-    /// the channel to RaftCore. A heartbeat in flight is not interrupted: the worker stops once it
-    /// has ended, and does not report it, see `HeartbeatSend::send()`. The worker also stops once
-    /// its event channel has closed and it has handled the events sent before.
+    /// Dropping the handle stops the worker at once while it waits for an event, for a quiet
+    /// period to end, or for room in the channel to RaftCore. A heartbeat in flight is not
+    /// interrupted: the worker stops once it has ended, and does not report it, see
+    /// `HeartbeatSend::send()`. The worker also stops once its event channel has closed and it has
+    /// handled the events sent before.
     pub(crate) fn run(self) -> (CancelHandleOf<C>, impl Future<Output = ()> + OptionalSend) {
         // `stopped` completes once `cancel` is dropped.
         let (cancel, stopped) = C::cancellable(std::future::pending::<()>());
@@ -110,6 +118,16 @@ where
             let changed = C::cancellable_by(self.rx.changed(), stopped.as_mut()).await;
             let Some(Ok(())) = changed else {
                 // The worker is stopped, or its event channel closed.
+                return Ok(());
+            };
+
+            // RaftCore sends an event only outside a quiet period. The event may still wait in the
+            // channel, behind the heartbeat in flight or a full channel to RaftCore, until a quiet
+            // period has started. Wait for the period to end before reading the event, so that the
+            // latest event sent meanwhile goes out. No await separates this check from the send.
+            let send_period = C::cancellable_by(self.wait_for_send_period(), stopped.as_mut()).await;
+            let Some(Ok(())) = send_period else {
+                // The worker is stopped, or RaftCore dropped the channel of the quiet periods.
                 return Ok(());
             };
 
@@ -145,6 +163,33 @@ where
                     return Ok(());
                 };
                 handled?;
+            }
+        }
+    }
+
+    /// Waits until the Leader may send to the target.
+    ///
+    /// A Leader that has lost its quorum sends nothing in a quiet period, see [`QuorumLossProbe`].
+    /// This waits for the current one to end, or for a quorum acknowledgement that ends it early.
+    /// It returns at once outside a quiet period, and returns an error if RaftCore drops the
+    /// channel of the quiet periods while one lasts.
+    async fn wait_for_send_period(&mut self) -> Result<(), RecvError> {
+        loop {
+            let probe = *self.quorum_loss_probe_rx.borrow_and_update();
+            let Some(quiet_for) = probe.and_then(|probe| probe.quiet_for(C::now())) else {
+                return Ok(());
+            };
+
+            tracing::debug!(
+                "{} holds back a heartbeat: quorum lost, keep quiet for {:?}",
+                self,
+                quiet_for
+            );
+
+            // Check again once the period ends, or once RaftCore publishes a new probe, such as
+            // after a quorum acknowledgement.
+            if let Ok(Err(closed)) = C::timeout(quiet_for, self.quorum_loss_probe_rx.changed()).await {
+                return Err(closed);
             }
         }
     }
