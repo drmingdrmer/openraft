@@ -149,6 +149,7 @@ metrics-logids = []
 features = [
     "bt",
     "compat",
+    "runtime-stats",
     "serde",
     "tracing-log",
 ]
