@@ -949,13 +949,14 @@ fn test_get_key_log_ids_long_same_leader() {
     UTConfig::<()>::run(async {
         // Many logs from same leader: [(1,0), (1,1), ..., (1,9)]
         // Expected: [(1,9)]
-        // Stresses binary search with many subdivisions
+        // Endpoints with the same leader cover the whole range, so no entry is read from storage.
         let logs: Vec<_> = (0..10).map(|i| log_id(1, 1, i)).collect();
         let mut reader = MockLogReader::new(logs);
 
         let result = LogIdList::get_key_log_ids(log_id(1, 1, 0)..=log_id(1, 1, 9), &mut reader).await.unwrap();
 
         assert_eq!(vec![log_id(1, 1, 9)], result);
+        assert!(reader.reads.is_empty(), "reads: {:?}", reader.reads);
     });
 }
 
