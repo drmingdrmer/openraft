@@ -1,8 +1,10 @@
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::Stream;
 use futures::StreamExt;
+use futures::channel::oneshot;
 use openraft::AnyError;
 use openraft::OptionalSend;
 use openraft::RaftNetworkFactory;
@@ -30,14 +32,20 @@ use tonic::transport::Channel;
 use crate::NodeId;
 use crate::TypeConfig;
 use crate::grpc::raft_service::MAX_MESSAGE_SIZE;
+use crate::network::timed_responses::TimedResponses;
+use crate::network::timed_responses::Waiting;
 use crate::protobuf as pb;
 use crate::protobuf::VoteRequest as PbVoteRequest;
 use crate::protobuf::VoteResponse as PbVoteResponse;
 use crate::protobuf::raft_service_client::RaftServiceClient;
 use crate::typ::*;
 
+mod timed_responses;
+
 #[cfg(test)]
 mod full_snapshot_test;
+#[cfg(test)]
+mod stream_append_test;
 
 /// Bytes that encoding a data chunk as a `pb::SnapshotRequest` adds to the chunk: one tag byte and
 /// a length varint of at most 10 bytes.
@@ -188,27 +196,59 @@ impl NetworkConnection {
 // - gRPC's native bidirectional streaming maps naturally to NetStreamAppend
 
 impl NetStreamAppend<TypeConfig> for NetworkConnection {
+    /// Sends the requests in one gRPC call, and bounds each wait on the target by
+    /// `option.soft_ttl()`.
+    ///
+    /// Opening the call, which connects and waits for the target to accept it, fails with
+    /// [`Timeout`] after `soft_ttl()`. So does the response stream once a request waits
+    /// `soft_ttl()` for a response, see `TimedResponses`. A stream that keeps answering in time,
+    /// or that has no request to answer, lives on.
     fn stream_append<'s, S>(
         &'s mut self,
         input: S,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> BoxFuture<'s, Result<BoxStream<'s, Result<AppendResult, RPCError>>, RPCError>>
     where
         S: Stream<Item = AppendEntriesRequest> + OptionalSend + Unpin + 'static,
     {
         let fu = async move {
-            let mut client = self.make_client().await?;
+            let timeout = Timeout {
+                action: RPCTypes::AppendEntries,
+                id: self.id,
+                target: self.target_node.node_id,
+                timeout: option.soft_ttl(),
+            };
 
-            let response = client
-                .stream_append(input.map(pb::AppendEntriesRequest::from))
+            // gRPC reads the requests in a task of its own, which drops them only once they end.
+            // The response stream ends them when it ends or is dropped, so that an idle request
+            // stream does not keep that task waiting forever.
+            let waiting = Arc::new(Waiting::default());
+            let (stop_requests, stopped) = oneshot::channel();
+            let requests = {
+                let waiting = waiting.clone();
+                input.take_until(stopped).map(move |req| {
+                    waiting.sent();
+                    pb::AppendEntriesRequest::from(req)
+                })
+            };
+
+            let open = async {
+                let mut client = self.make_client().await?;
+                client
+                    .stream_append(requests)
+                    .await
+                    .map_err(|e| RPCError::Network(NetworkError::<TypeConfig>::new(&e)))
+            };
+            let response = TypeConfig::timeout(timeout.timeout, open)
                 .await
-                .map_err(|e| RPCError::Network(NetworkError::<TypeConfig>::new(&e)))?;
+                .map_err(|_elapsed| RPCError::Timeout(timeout.clone()))??;
 
-            let output = response.into_inner().map(|result| {
+            let responses = response.into_inner().map(|result| {
                 let resp = result.map_err(|e| RPCError::Network(NetworkError::<TypeConfig>::new(&e)))?;
                 Self::pb_to_stream_result(resp)
             });
 
+            let output = TimedResponses::new(responses, waiting, stop_requests, timeout);
             Ok(Box::pin(output) as BoxStream<'s, _>)
         };
 
