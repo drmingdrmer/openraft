@@ -97,19 +97,24 @@ fn test_append_entries_vote_is_rejected() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An append anchored at an entry the state machine has applied matches: the entry is in the
+/// follower's log, committed, and applied, so the follower accepts the leader's `prev_log_id`.
 #[test]
 fn test_append_entries_prev_log_id_is_applied() -> anyhow::Result<()> {
-    // An applied log id has to be committed thus
+    let applied = log_id(1, 1, 2);
+
     let mut eng = eng();
     eng.state.vote = Leased::new(UTConfig::<()>::now(), Duration::from_millis(500), Vote::new(1, 2));
+    eng.state.apply_progress_mut().try_update_all(applied);
     eng.output.take_commands();
 
-    let res = eng.append_entries(
-        &Vote::new_committed(2, 1),
-        LogSegment::new(Some(log_id(0, 1, 0)), vec![]),
-    );
+    assert_eq!(Some(applied), eng.state.get_log_id(applied.index()));
+    assert_eq!(Some(&applied), eng.state.local_committed());
+    assert_eq!(Some(&applied), eng.state.io_applied());
 
-    assert_eq!(Ok(Some(log_id(0, 1, 0))), res);
+    let res = eng.append_entries(&Vote::new_committed(2, 1), LogSegment::new(Some(applied), vec![]));
+
+    assert_eq!(Ok(Some(applied)), res);
     assert_eq!(None, eng.state.log_ids.purged());
     assert_eq!(
         &[
@@ -138,7 +143,7 @@ fn test_append_entries_prev_log_id_is_applied() -> anyhow::Result<()> {
                 when: Some(Condition::IOFlushed {
                     io_id: IOId::new_log_io(Vote::new(2, 1).to_committed(), None)
                 }),
-                io_id: IOId::new_log_io(Vote::new(2, 1).to_committed(), Some(log_id(0, 1, 0)))
+                io_id: IOId::new_log_io(Vote::new(2, 1).to_committed(), Some(applied))
             }
         ],
         eng.output.take_commands()
