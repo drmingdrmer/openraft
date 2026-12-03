@@ -1,4 +1,5 @@
 use std::io;
+use std::ops::Bound;
 
 use openraft::RaftLogReader;
 use openraft::StorageError;
@@ -258,6 +259,57 @@ async fn unfinished_in_place_mutation_fences_the_store() -> anyhow::Result<()> {
     tracing::info!("reopen and verify the last published vote");
     {
         assert_eq!(Some(vote), LogStore::open(directory.path())?.read_vote().await?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn try_get_log_entries_reads_empty_and_reversed_ranges() -> anyhow::Result<()> {
+    let directory = TempDir::new()?;
+    let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+
+    for (mode, mut store) in [
+        ("memory", LogStore::default()),
+        ("persistent", LogStore::open(directory.path())?),
+    ] {
+        tracing::info!(mode, "store entries 0..=2");
+        {
+            let data = ArchiveBuffer::new("key", "value")?;
+            store
+                .blocking_append((0..3).map(|index| Entry::new(id(index), Payload::Normal(data.clone()))))
+                .await?;
+        }
+
+        tracing::info!(
+            mode,
+            "read ranges that BTreeMap::range rejects, ranges at the u64 limits, and ordinary ranges"
+        );
+        {
+            let cases = [
+                ((Bound::Excluded(1), Bound::Excluded(1)), vec![]),
+                ((Bound::Included(2), Bound::Included(1)), vec![]),
+                ((Bound::Excluded(2), Bound::Excluded(1)), vec![]),
+                ((Bound::Excluded(u64::MAX), Bound::Unbounded), vec![]),
+                ((Bound::Unbounded, Bound::Excluded(0)), vec![]),
+                ((Bound::Included(1), Bound::Included(1)), vec![1]),
+                ((Bound::Excluded(0), Bound::Excluded(2)), vec![1]),
+                ((Bound::Unbounded, Bound::Included(u64::MAX)), vec![0, 1, 2]),
+                ((Bound::Unbounded, Bound::Unbounded), vec![0, 1, 2]),
+            ];
+            for (range, want) in cases {
+                let entries = store.try_get_log_entries(range).await?;
+                let got: Vec<u64> = entries.iter().map(|entry| entry.log_id.index).collect();
+                assert_eq!(want, got, "{mode} store reads {range:?}");
+            }
+        }
+    }
+
+    tracing::info!("fence a persistent store: an empty range still returns the fence error");
+    {
+        let mut store = LogStore::open(directory.path())?;
+        store.fail_at("after_file_sync").await;
+        assert!(store.save_vote(&VoteOf::<TypeConfig>::new(1, 1)).await.is_err());
+        assert!(store.try_get_log_entries((Bound::Excluded(1), Bound::Excluded(1))).await.is_err());
     }
     Ok(())
 }
