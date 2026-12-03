@@ -1,7 +1,9 @@
+use std::future::ready;
 use std::pin::Pin;
 
 use futures::Stream;
 use futures::StreamExt;
+use futures::channel::oneshot;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
@@ -191,6 +193,10 @@ impl RaftService for RaftServiceImpl {
     ///
     /// This enables efficient pipelining of log replication where multiple
     /// AppendEntries requests can be in-flight simultaneously.
+    ///
+    /// A request that the service fails to receive, such as one larger than [`MAX_MESSAGE_SIZE`],
+    /// ends the input. The response stream then ends with that error, after the responses to the
+    /// requests before it.
     async fn stream_append(
         &self,
         request: Request<Streaming<pb::AppendEntriesRequest>>,
@@ -199,8 +205,20 @@ impl RaftService for RaftServiceImpl {
 
         let input = request.into_inner();
 
-        // Convert pb stream to openraft AppendEntriesRequest stream
-        let input_stream = input.filter_map(|r| async move { r.ok().map(Into::into) });
+        // Convert pb stream to openraft AppendEntriesRequest stream, ending it at the first error,
+        // which goes to `input_error_rx`. `Streaming` is not safe to poll past an error: after a
+        // message over the size limit, it reads the rest of that message as new messages, then
+        // returns an EOF error on every poll.
+        let (input_error_tx, input_error_rx) = oneshot::channel::<Status>();
+        let input_stream = futures::stream::unfold((input, input_error_tx), |(mut input, input_error_tx)| async move {
+            match input.next().await? {
+                Ok(req) => Some((AppendEntriesRequest::from(req), (input, input_error_tx))),
+                Err(status) => {
+                    input_error_tx.send(status).ok();
+                    None
+                }
+            }
+        });
 
         // Call Raft::stream_append
         let output = self.raft_node.stream_append(input_stream);
@@ -212,7 +230,10 @@ impl RaftService for RaftServiceImpl {
             Err(fatal) => Err(Status::internal(format!("Fatal Raft error: {}", fatal))),
         });
 
-        Ok(Response::new(Box::pin(output_stream)))
+        // The sender is dropped without sending when the input ends without an error.
+        let input_error = futures::stream::once(input_error_rx).filter_map(|received| ready(received.ok().map(Err)));
+
+        Ok(Response::new(Box::pin(output_stream.chain(input_error))))
     }
 }
 
@@ -220,18 +241,25 @@ impl RaftService for RaftServiceImpl {
 mod tests {
     use std::sync::Arc;
 
+    use futures::StreamExt;
     use openraft::Config;
     use openraft::type_config::TypeConfigExt;
     use openraft::vote::RaftLeaderId;
     use openraft::vote::RaftVote;
+    use tonic::Code;
     use tonic::Request;
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
 
+    use super::MAX_MESSAGE_SIZE;
     use super::RaftServiceImpl;
     use crate::Raft;
     use crate::TypeConfig;
     use crate::network::Network;
     use crate::protobuf as pb;
+    use crate::protobuf::raft_service_client::RaftServiceClient;
     use crate::protobuf::raft_service_server::RaftService;
+    use crate::protobuf::raft_service_server::RaftServiceServer;
     use crate::store::LogStore;
     use crate::store::StateMachineStore;
     use crate::typ::LogId;
@@ -262,6 +290,71 @@ mod tests {
                 hint: Some(pb::ConflictHint { log_ids: vec![] }),
             };
             assert_eq!(expected, response);
+        });
+    }
+
+    /// A request that node 1 fails to decode ends the response stream with the decode error, after
+    /// the response to the request before it, so the leader cannot take the short stream for a
+    /// complete one.
+    #[test]
+    fn stream_append_ends_with_the_input_error() {
+        TypeConfig::run(async {
+            let mut client = {
+                tracing::info!("--- serve node 1 with the message limit of start_raft_app");
+
+                let config = Arc::new(Config::default().validate().unwrap());
+                let state_machine = Arc::new(StateMachineStore::default());
+                let raft = Raft::new(1, config, Network { id: 1 }, LogStore::default(), state_machine).await.unwrap();
+
+                let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let addr = incoming.local_addr().unwrap();
+                let service =
+                    RaftServiceServer::new(RaftServiceImpl::new(raft)).max_decoding_message_size(MAX_MESSAGE_SIZE);
+                TypeConfig::spawn(Server::builder().add_service(service).serve_with_incoming(incoming));
+
+                RaftServiceClient::connect(format!("http://{}", addr)).await.unwrap()
+            };
+
+            tracing::info!(
+                limit = MAX_MESSAGE_SIZE,
+                "--- send a heartbeat, then a request over the limit"
+            );
+            {
+                let heartbeat = pb::AppendEntriesRequest {
+                    vote: Some(pb::Vote::from_leader_id(pb::LeaderId::new(1, 2), true)),
+                    prev_log_id: None,
+                    entries: vec![],
+                    leader_commit: None,
+                };
+                let entry = pb::Entry {
+                    term: 1,
+                    index: 1,
+                    app_data: Some(pb::SetRequest {
+                        key: "k".repeat(MAX_MESSAGE_SIZE),
+                        value: String::new(),
+                    }),
+                    membership: None,
+                };
+                let oversized = pb::AppendEntriesRequest {
+                    entries: vec![entry],
+                    ..heartbeat.clone()
+                };
+
+                let input = futures::stream::iter([heartbeat, oversized]);
+                let mut output = client.stream_append(input).await.unwrap().into_inner();
+
+                let accepted = pb::AppendEntriesResponse {
+                    rejected_by: None,
+                    conflict: false,
+                    last_log_id: None,
+                    hint: None,
+                };
+                assert_eq!(accepted, output.next().await.unwrap().unwrap());
+
+                let status = output.next().await.unwrap().unwrap_err();
+                assert_eq!(Code::OutOfRange, status.code(), "{}", status);
+                assert!(output.next().await.is_none());
+            }
         });
     }
 }
