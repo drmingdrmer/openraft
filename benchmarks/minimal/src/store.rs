@@ -15,8 +15,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use futures::Stream;
+#[cfg(all(test, feature = "apply-pipeline"))]
 use futures::StreamExt;
-use futures::future::Either;
+#[cfg(test)]
 use futures::stream;
 use openraft::OptionalSend;
 use openraft::RaftTypeConfig;
