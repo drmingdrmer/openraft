@@ -16,6 +16,7 @@ use crate::app::App;
 
 pub mod app;
 pub mod http_api;
+pub mod read_error;
 
 // Share the RocksDB example's checkpoint transport with Jepsen's type configuration.
 #[path = "../../../examples/raft-kv-rocksdb/src/network/mod.rs"]
@@ -153,7 +154,7 @@ pub async fn start_raft_node(options: Opt) -> std::io::Result<()> {
         app_http::Server::new(app)
             .add_openraft_routes()
             .post("/append-membership", http_api::append_membership)
-            .post("/read", http_api::read)
+            .post_raft("/read", http_api::read)
             .post_raft("/linearizable_read", http_api::linearizable_read)
             .post("/transfer-leader", http_api::transfer_leader)
             .run(api_addr)
