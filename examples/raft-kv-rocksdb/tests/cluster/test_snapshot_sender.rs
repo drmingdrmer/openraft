@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fs;
 use std::future;
@@ -17,6 +19,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use openraft::Membership;
 use openraft::NodeInfo;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::ReplicationClosed;
@@ -263,6 +266,49 @@ fn test_cancel_while_the_reply_body_is_pending() -> anyhow::Result<()> {
             };
             let result = network.full_snapshot(vote, snapshot, cancel, RPCOption::new(TIMEOUT)).await;
             assert_eq!(Err(StreamingError::Closed(closed)), result);
+        }
+
+        Ok(())
+    })
+}
+
+/// The sender refuses metadata that the receiver would reject before it connects, and reports it
+/// as unreachable, so that the replication backs off instead of sending it again at once.
+#[test]
+fn test_sender_refuses_metadata_too_large_for_the_receiver() -> anyhow::Result<()> {
+    TypeConfig::run(async {
+        crate::util::init_observability();
+        let base_dir = tempfile::tempdir()?;
+        let addr_size = 2 * dir_transfer::MAX_CHUNK_SIZE;
+
+        tracing::info!(
+            addr_size,
+            "Send a checkpoint whose node address is longer than a message"
+        );
+        {
+            let addr = "x".repeat(addr_size);
+            let nodes = BTreeMap::from([(1, NodeInfo::new(&addr, ""))]);
+            let members = Membership::new(vec![BTreeSet::from([1])], nodes)?;
+            let snapshot = Snapshot {
+                meta: SnapshotMeta {
+                    last_log_id: Some(log_id::<TypeConfig>(1, 1, 5)),
+                    last_membership: StoredMembership::new(Some(log_id::<TypeConfig>(1, 1, 1)), members),
+                },
+                snapshot: SnapshotData::new_empty(base_dir.path())?,
+            };
+            // A refused connection is also unreachable, so the reason tells the two apart.
+            let node = NodeInfo::new("127.0.0.1:1", "127.0.0.1:1");
+            let mut network = NetworkFactory::new().new_client(2, &node).await;
+            let vote = Vote::new_committed(1, 1);
+            let cancel = future::pending();
+            let result = network.full_snapshot(vote, snapshot, cancel, RPCOption::new(TIMEOUT)).await;
+            let Err(StreamingError::Unreachable(error)) = result else {
+                anyhow::bail!("expected Unreachable, got {result:?}");
+            };
+            let reason = error.to_string();
+            let refused =
+                reason.contains("snapshot vote and meta of") && reason.contains("exceeds the receiver's limit");
+            assert!(refused, "{reason}");
         }
 
         Ok(())
