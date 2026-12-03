@@ -80,8 +80,9 @@ where C: RaftTypeConfig
     ///   `Raft::install_full_snapshot()` returned, whose vote tells the sender whether a higher
     ///   vote rejected the snapshot
     /// - `Ok(response)` with the current vote for any other chunk
-    /// - `Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(...)))` if chunks arrive
-    ///   out of order
+    /// - `Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(...)))` if a chunk does
+    ///   not continue the bytes received so far: a new transfer that does not start at offset 0, a
+    ///   chunk that starts past the received bytes, or a final chunk that ends before them
     /// - `Err(RaftError::Fatal(...))` on fatal errors
     fn install_snapshot(
         &self,
@@ -159,7 +160,7 @@ where
         // If done, finalize the snapshot
         if done {
             let streaming = streaming.take().unwrap();
-            let data = streaming.finish(snapshot_meta.signature()).await?;
+            let data = streaming.finish(&req).await?;
 
             tracing::info!(snapshot_meta = debug(&snapshot_meta), "Finished streaming snapshot");
 
