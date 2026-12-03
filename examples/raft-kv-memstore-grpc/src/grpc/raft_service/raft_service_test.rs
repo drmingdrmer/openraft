@@ -122,6 +122,88 @@ fn stream_append_ends_with_the_input_error() {
     });
 }
 
+/// An append request that lacks `vote` or `vote.leader_id` fails with `InvalidArgument`, unary or
+/// streamed, before it reaches Raft, so node 1 keeps serving complete requests.
+#[test]
+fn append_rejects_an_incomplete_request() {
+    TypeConfig::run(async {
+        let mut client = {
+            tracing::info!("--- serve node 1");
+
+            let config = Arc::new(Config::default().validate().unwrap());
+            let state_machine = Arc::new(StateMachineStore::default());
+            let raft = Raft::new(1, config, Network { id: 1 }, LogStore::default(), state_machine).await.unwrap();
+
+            let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = incoming.local_addr().unwrap();
+            let service = RaftServiceServer::new(RaftServiceImpl::new(raft));
+            TypeConfig::spawn(Server::builder().add_service(service).serve_with_incoming(incoming));
+
+            RaftServiceClient::connect(format!("http://{}", addr)).await.unwrap()
+        };
+
+        let complete = pb::AppendEntriesRequest {
+            vote: Some(pb::Vote::from_leader_id(pb::LeaderId::new(1, 2), true)),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        };
+        let accepted = pb::AppendEntriesResponse {
+            rejected_by: None,
+            conflict: false,
+            last_log_id: None,
+            hint: None,
+        };
+        let no_leader_id = pb::Vote {
+            leader_id: None,
+            committed: true,
+        };
+        let incomplete = [
+            ("vote", pb::AppendEntriesRequest {
+                vote: None,
+                ..complete.clone()
+            }),
+            ("vote.leader_id", pb::AppendEntriesRequest {
+                vote: Some(no_leader_id),
+                ..complete.clone()
+            }),
+        ];
+
+        for (field, request) in incomplete {
+            let message = format!("Missing `{}` in AppendEntriesRequest", field);
+
+            tracing::info!(field, "--- send a unary append whose request lacks the field");
+            {
+                let status = client.append_entries(request.clone()).await.unwrap_err();
+                assert_eq!(Code::InvalidArgument, status.code(), "{}", status);
+                assert_eq!(message, status.message());
+            }
+
+            tracing::info!(
+                field,
+                "--- stream a request that lacks the field between two complete ones"
+            );
+            {
+                let input = futures::stream::iter([complete.clone(), request, complete.clone()]);
+                let mut output = client.stream_append(input).await.unwrap().into_inner();
+
+                assert_eq!(accepted, output.next().await.unwrap().unwrap());
+
+                let status = output.next().await.unwrap().unwrap_err();
+                assert_eq!(Code::InvalidArgument, status.code(), "{}", status);
+                assert_eq!(message, status.message());
+                assert!(output.next().await.is_none());
+            }
+        }
+
+        tracing::info!("--- node 1 still accepts a complete request");
+        {
+            let response = client.append_entries(complete).await.unwrap().into_inner();
+            assert_eq!(accepted, response);
+        }
+    });
+}
+
 /// A snapshot meta that lacks a field Raft needs fails with `InvalidArgument`, and node 1
 /// installs nothing.
 #[test]
