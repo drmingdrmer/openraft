@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::panic::PanicHookInfo;
 use std::time::Duration;
 
+use futures::SinkExt;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use futures::channel::oneshot;
@@ -201,6 +202,43 @@ async fn run_test(router: Router) {
         .unwrap();
     println!("read resp: {:#?}", resp);
     assert_eq!("bar", resp);
+}
+
+/// A caller that drops its reply receiver ends only its own request: the node keeps serving the
+/// requests that follow.
+#[test]
+fn test_dropped_reply_receiver() {
+    TypeConfig::run(async {
+        let router = Router::default();
+        TypeConfig::spawn(start_raft(NodeId::new(1), router.clone()));
+
+        tracing::info!("--- wait for node 1 to register its inbox in the router");
+        let mut inbox = {
+            let registered = async {
+                loop {
+                    if let Some(tx) = router.targets.borrow().get(&NodeId::new(1)) {
+                        return tx.clone();
+                    }
+                    TypeConfig::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            TypeConfig::timeout(Duration::from_secs(10), registered).await.unwrap()
+        };
+
+        tracing::info!("--- node 1 gets a metrics request whose caller already dropped its receiver");
+        {
+            let (resp_tx, resp_rx) = oneshot::channel();
+            drop(resp_rx);
+            inbox.send(("/mng/metrics".to_string(), encode(()), resp_tx)).await.unwrap();
+        }
+
+        tracing::info!("--- the next metrics request to node 1 still gets node 1's reply");
+        {
+            let request = router.send::<(), RaftMetrics, Infallible>(NodeId::new(1), "/mng/metrics", ());
+            let metrics = TypeConfig::timeout(Duration::from_secs(10), request).await.unwrap().unwrap();
+            assert_eq!(NodeId::new(1), metrics.id);
+        }
+    });
 }
 
 /// A snapshot transfer returns the target's reply once the target answers, and returns `Closed`
