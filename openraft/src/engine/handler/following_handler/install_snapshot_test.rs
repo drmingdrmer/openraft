@@ -59,9 +59,14 @@ fn eng() -> Engine<UTConfig> {
 }
 
 #[test]
-fn test_install_snapshot_lt_last_snapshot() -> anyhow::Result<()> {
-    // Snapshot will not be installed because new `last_log_id` is less or equal current
-    // `snapshot_meta.last_log_id`. The reply waits for the flush of the logs it covers.
+fn test_install_snapshot_eq_last_snapshot_covered_by_committed() -> anyhow::Result<()> {
+    // The incoming snapshot ends at the last log ID of the recorded snapshot, (2,1,2), which also
+    // lies in the committed prefix ending at (3,1,5). The snapshot is not installed because
+    // `install_full_snapshot()` returns at its committed check, before `update_snapshot()`
+    // compares the last log ID with the recorded snapshot's; `update_snapshot_test.rs` covers that
+    // comparison. The committed check accepts a log IO up to (2,1,2) under the leader's vote and
+    // returns a condition that waits for this IO to flush. `UpdateIOProgress` marks it flushed
+    // once the earlier vote IO has flushed.
     let mut eng = eng();
     let vote = *eng.state.vote_ref();
     let vote_io = IOId::new(&vote);
