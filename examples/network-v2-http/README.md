@@ -85,9 +85,12 @@ streaming format instead.
 
 ## Error Mapping
 
-The client does not retry RPCs itself. Connection failures are mapped to
-`RPCError::Unreachable`, letting OpenRaft apply its normal backoff behavior.
-Other HTTP and decode failures are mapped to `RPCError::Network`.
+The client does not retry RPCs itself. A request whose deadline,
+`RPCOption::soft_ttl()`, expires while it is sent or while its response body is
+read is mapped to `RPCError::Timeout`, which names the RPC, the sending node,
+and the target. Connection failures are mapped to `RPCError::Unreachable`,
+letting OpenRaft apply its normal backoff behavior. Other HTTP and decode
+failures are mapped to `RPCError::Network`.
 
 The server returns:
 
