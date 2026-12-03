@@ -1317,10 +1317,11 @@ where
         Self::feed_10_logs_vote_self(&mut store).await?;
 
         store.purge(log_id::<C>(0, 0, 0)).await?;
+        let surviving = (1..=10).map(|index| log_id_0::<C>(1, index)).collect();
+        Self::assert_log_after_purge(&mut store, log_id_0::<C>(0, 0), log_id_0::<C>(1, 10), surviving).await?;
 
-        // `purge()` does not have to do the purge at once.
-        // The implementation may choose to do it in the background.
-        C::sleep(Duration::from_millis(1_000)).await;
+        let ent = store.try_get_log_entry(1).await?;
+        assert_eq!(Some(log_id_0::<C>(1, 1)), ent.map(|x| x.log_id()));
 
         let ent = store.try_get_log_entry(3).await?;
         assert_eq!(Some(log_id_0::<C>(1, 3)), ent.map(|x| x.log_id()));
@@ -1433,14 +1434,7 @@ where
         tracing::info!("--- delete advance last present logs");
         {
             store.purge(log_id_0::<C>(2, 3)).await?;
-
-            // `purge()` does not have to do the purge at once.
-            // The implementation may choose to do it in the background.
-            C::sleep(Duration::from_millis(1_000)).await;
-
-            let st = store.get_log_state().await?;
-            assert_eq!(Some(log_id_0::<C>(2, 3)), st.last_purged_log_id);
-            assert_eq!(Some(log_id_0::<C>(2, 3)), st.last_log_id);
+            Self::assert_log_after_purge(&mut store, log_id_0::<C>(2, 3), log_id_0::<C>(2, 3), vec![]).await?;
         }
 
         Ok(())
@@ -1450,10 +1444,8 @@ where
         Self::feed_10_logs_vote_self(&mut store).await?;
 
         store.purge(log_id_0::<C>(1, 3)).await?;
-
-        // `purge()` does not have to do the purge at once.
-        // The implementation may choose to do it in the background.
-        C::sleep(Duration::from_millis(1_000)).await;
+        let surviving = (4..=10).map(|index| log_id_0::<C>(1, index)).collect();
+        Self::assert_log_after_purge(&mut store, log_id_0::<C>(1, 3), log_id_0::<C>(1, 10), surviving).await?;
 
         let res = store.get_log_id(0).await;
         assert!(res.is_err());
@@ -1500,13 +1492,7 @@ where
         tracing::info!("--- no logs, return default");
         {
             store.purge(log_id_0::<C>(1, 2)).await?;
-
-            // `purge()` does not have to do the purge at once.
-            // The implementation may choose to do it in the background.
-            C::sleep(Duration::from_millis(1_000)).await;
-
-            let last_log_id = store.get_log_state().await?.last_log_id;
-            assert_eq!(Some(log_id_0::<C>(1, 2)), last_log_id);
+            Self::assert_log_after_purge(&mut store, log_id_0::<C>(1, 2), log_id_0::<C>(1, 2), vec![]).await?;
         }
 
         Ok(())
@@ -1550,22 +1536,9 @@ where
         Self::feed_10_logs_vote_self(&mut store).await?;
 
         store.purge(log_id_0::<C>(0, 0)).await?;
+        let surviving = (1..=10).map(|index| log_id_0::<C>(1, index)).collect();
+        Self::assert_log_after_purge(&mut store, log_id_0::<C>(0, 0), log_id_0::<C>(1, 10), surviving).await?;
 
-        // `purge()` does not have to do the purge at once.
-        // The implementation may choose to do it in the background.
-        C::sleep(Duration::from_millis(1_000)).await;
-
-        let logs = store.try_get_log_entries(0..100).await?;
-        assert_eq!(logs.len(), 10);
-        assert_eq!(logs[0].index(), 1);
-
-        assert_eq!(
-            LogState {
-                last_purged_log_id: Some(log_id_0::<C>(0, 0)),
-                last_log_id: Some(log_id_0::<C>(1, 10)),
-            },
-            store.get_log_state().await?
-        );
         Ok(())
     }
 
@@ -1575,22 +1548,9 @@ where
         Self::feed_10_logs_vote_self(&mut store).await?;
 
         store.purge(log_id_0::<C>(1, 5)).await?;
+        let surviving = (6..=10).map(|index| log_id_0::<C>(1, index)).collect();
+        Self::assert_log_after_purge(&mut store, log_id_0::<C>(1, 5), log_id_0::<C>(1, 10), surviving).await?;
 
-        // `purge()` does not have to do the purge at once.
-        // The implementation may choose to do it in the background.
-        C::sleep(Duration::from_millis(1_000)).await;
-
-        let logs = store.try_get_log_entries(0..100).await?;
-        assert_eq!(logs.len(), 5);
-        assert_eq!(logs[0].index(), 6);
-
-        assert_eq!(
-            LogState {
-                last_purged_log_id: Some(log_id_0::<C>(1, 5)),
-                last_log_id: Some(log_id_0::<C>(1, 10)),
-            },
-            store.get_log_state().await?
-        );
         Ok(())
     }
 
@@ -1600,21 +1560,8 @@ where
         Self::feed_10_logs_vote_self(&mut store).await?;
 
         store.purge(log_id_0::<C>(1, 20)).await?;
+        Self::assert_log_after_purge(&mut store, log_id_0::<C>(1, 20), log_id_0::<C>(1, 20), vec![]).await?;
 
-        // `purge()` does not have to do the purge at once.
-        // The implementation may choose to do it in the background.
-        C::sleep(Duration::from_millis(1_000)).await;
-
-        let logs = store.try_get_log_entries(0..100).await?;
-        assert_eq!(logs.len(), 0);
-
-        assert_eq!(
-            LogState {
-                last_purged_log_id: Some(log_id_0::<C>(1, 20)),
-                last_log_id: Some(log_id_0::<C>(1, 20)),
-            },
-            store.get_log_state().await?
-        );
         Ok(())
     }
 
@@ -1721,10 +1668,8 @@ where
         Self::feed_10_logs_vote_self(&mut store).await?;
 
         store.purge(log_id_0::<C>(0, 0)).await?;
-
-        // `purge()` does not have to do the purge at once.
-        // The implementation may choose to do it in the background.
-        C::sleep(Duration::from_millis(1_000)).await;
+        let surviving = (1..=10).map(|index| log_id_0::<C>(1, index)).collect();
+        Self::assert_log_after_purge(&mut store, log_id_0::<C>(0, 0), log_id_0::<C>(1, 10), surviving).await?;
 
         append(&mut store, [blank_ent_0::<C>(2, 11)]).await?;
 
@@ -1889,6 +1834,38 @@ where
     /// Helper to set default vote.
     pub async fn default_vote(sto: &mut LS) -> Result<(), io::Error> {
         sto.save_vote(&VoteOf::<C>::from_term_node_id(1u64.into(), NODE_ID.into())).await?;
+
+        Ok(())
+    }
+
+    /// Checks the log right after [`RaftLogStorage::purge`] returned, without waiting for a
+    /// deletion that the store may still run in the background.
+    ///
+    /// [`RaftLogStorage::get_log_state`] must report `purged` as `last_purged_log_id` and `last` as
+    /// `last_log_id`. A reader acquired after `purge()` returned must omit every entry at or before
+    /// the purge boundary, so it returns exactly the entries of `surviving`.
+    async fn assert_log_after_purge(
+        store: &mut LS,
+        purged: LogIdOf<C>,
+        last: LogIdOf<C>,
+        surviving: Vec<LogIdOf<C>>,
+    ) -> Result<(), io::Error> {
+        assert_eq!(
+            LogState {
+                last_purged_log_id: Some(purged),
+                last_log_id: Some(last),
+            },
+            store.get_log_state().await?,
+            "log state right after purge() returned"
+        );
+
+        let mut reader = store.get_log_reader().await;
+        let entries = reader.try_get_log_entries(0..).await?;
+        let log_ids: Vec<_> = entries.into_iter().map(|entry| entry.log_id()).collect();
+        assert_eq!(
+            surviving, log_ids,
+            "entries of a reader acquired right after purge() returned"
+        );
 
         Ok(())
     }
