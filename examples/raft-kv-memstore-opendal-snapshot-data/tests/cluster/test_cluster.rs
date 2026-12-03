@@ -76,8 +76,6 @@ fn test_cluster() {
 }
 
 async fn run_test(rafts: &[Raft], router: Router) {
-    let _ = router;
-
     // Wait for server to start up.
     TypeConfig::sleep(Duration::from_millis(200)).await;
 
@@ -98,6 +96,14 @@ async fn run_test(rafts: &[Raft], router: Router) {
         println!("write resp: {:#?}", resp);
         let resp = raft1.client_write(types_kv::Request::set("foo2", "bar2")).await.unwrap();
         println!("write resp: {:#?}", resp);
+    }
+
+    println!("=== read foo1 through node-1's /app/read");
+    {
+        // The read waits for node 1 to apply its read log ID, then returns the stored value.
+        let resp: types_kv::Response = router.send(1, "/app/read", "foo1".to_string()).await.unwrap();
+        println!("read resp: {:#?}", resp);
+        assert_eq!(resp.value.map(|v| v.value).as_deref(), Some("bar1"));
     }
 
     println!("=== let node-1 take a snapshot");
