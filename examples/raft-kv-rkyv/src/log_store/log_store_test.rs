@@ -225,7 +225,21 @@ async fn cancelled_update_keeps_cache_and_disk_in_one_generation() -> anyhow::Re
     tracing::info!("verify the completed background write updates the cache before another publication");
     {
         assert_eq!(Some(vote), store.read_vote().await?);
-        store.save_committed(None).await?;
+        assert!(
+            LogStore::open(directory.path()).is_err(),
+            "the open store still rejects a second writer"
+        );
+    }
+
+    tracing::info!("reopen with no further publication: the cancelled write alone must have reached disk");
+    {
+        tracing::info!("wait until the blocking job, which releases the store lock first, drops its handle");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while std::sync::Arc::strong_count(&store.inner) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
         drop(store);
         assert_eq!(Some(vote), LogStore::open(directory.path())?.read_vote().await?);
     }
