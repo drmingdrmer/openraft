@@ -99,9 +99,9 @@ impl Node {
                     "/raft/append-batch" => api::append_batch(&self.groups, payload).await,
                     _ => {
                         tracing::warn!("unknown node path: {}", path);
-                        encode::<Result<(), typ::RaftError>>(Err(typ::RaftError::Fatal(
+                        Ok(encode::<Result<(), typ::RaftError>>(Err(typ::RaftError::Fatal(
                             openraft::error::Fatal::Stopped,
-                        )))
+                        ))))
                     }
                 };
                 let _ = response_tx.send(res);
@@ -112,9 +112,9 @@ impl Node {
             let group = match self.groups.get(&group_id) {
                 Some(g) => g,
                 None => {
-                    let _ = response_tx.send(encode::<Result<(), typ::RaftError>>(Err(typ::RaftError::Fatal(
+                    let _ = response_tx.send(Ok(encode::<Result<(), typ::RaftError>>(Err(typ::RaftError::Fatal(
                         openraft::error::Fatal::Stopped,
-                    ))));
+                    )))));
                     continue;
                 }
             };
@@ -173,12 +173,14 @@ impl Node {
                     });
                     continue;
                 }
-                "/mng/init" => api::init(group).await,
-                "/mng/metrics" => api::metrics(group).await,
+                "/mng/init" => Ok(api::init(group).await),
+                "/mng/metrics" => Ok(api::metrics(group).await),
 
                 _ => {
                     tracing::warn!("unknown path: {}", path);
-                    encode::<Result<(), typ::RaftError>>(Err(typ::RaftError::Fatal(openraft::error::Fatal::Stopped)))
+                    Ok(encode::<Result<(), typ::RaftError>>(Err(typ::RaftError::Fatal(
+                        openraft::error::Fatal::Stopped,
+                    ))))
                 }
             };
 
