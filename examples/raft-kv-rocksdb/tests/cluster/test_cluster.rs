@@ -11,6 +11,7 @@ use openraft::NodeInfo as Node;
 use openraft::async_runtime::AsyncRuntime;
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::alias::AsyncRuntimeOf;
+use openraft::vote::RaftLeaderId;
 use raft_kv_rocksdb::TypeConfig;
 use raft_kv_rocksdb::start_example_raft_node;
 use raft_kv_rocksdb::typ::LogId;
@@ -113,13 +114,29 @@ async fn test_cluster_inner() -> Result<(), Box<dyn std::error::Error + Send + S
     println!("=== init single node cluster");
     leader.init().await??;
 
-    println!("=== get metrics after init, wait until leader is elected");
-    loop {
-        let metrics = leader.metrics().await?;
-        if metrics.current_leader == Some(1) {
-            break;
+    println!(
+        "=== wait until node 1 leads and commits an entry of its own term; until then it rejects add-learner with UncommittedLeaderLog"
+    );
+    {
+        let deadline = TypeConfig::now() + TIMEOUT;
+        loop {
+            let metrics = leader.metrics().await?;
+            let own_term_committed = metrics
+                .cluster_committed
+                .as_ref()
+                .is_some_and(|log_id| *log_id.committed_leader_id() == metrics.vote.leader_id().to_committed());
+            if metrics.current_leader == Some(1) && own_term_committed {
+                break;
+            }
+            if TypeConfig::now() >= deadline {
+                return Err(format!(
+                    "node 1 did not lead and commit an entry of its own term within {:?}; last metrics: {}",
+                    TIMEOUT, metrics
+                )
+                .into());
+            }
+            TypeConfig::sleep(POLL_INTERVAL).await;
         }
-        TypeConfig::sleep(Duration::from_millis(500)).await;
     }
 
     // --- 2. Add node 2 and 3 to the cluster as `Learner`, to let them start to receive log
