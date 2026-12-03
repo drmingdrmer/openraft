@@ -118,7 +118,7 @@ fn test_waiting_write_lets_other_groups_append() {
         tracing::info!("--- node 1 replies to the users write through its own response channel");
         {
             let reply: Result<ClientWriteResponse, RaftError<ClientWriteError>> =
-                decode(&users_write_rx.await.unwrap());
+                decode(&users_write_rx.await.unwrap().unwrap()).unwrap();
             assert_eq!(2, reply.unwrap().log_id.index);
         }
     });

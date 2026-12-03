@@ -105,5 +105,6 @@ multi-raft-kv/
         ├── main.rs
         ├── test_cluster.rs   # Integration tests
         ├── test_transfer_leader.rs  # Leader transfer to a lagging node
+        ├── test_type_mismatch.rs  # A request or reply of the wrong type fails only itself
         └── test_waiting_write.rs  # A waiting client write lets other groups go on
 ```
