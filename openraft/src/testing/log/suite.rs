@@ -1140,9 +1140,14 @@ where
         {
             let logs = store.limited_get_log_entries(5, 7).await?;
 
-            assert!(!logs.is_empty());
-            assert!(logs.len() <= 2);
-            assert_eq!(logs[0].log_id(), log_id_0::<C>(1, 5));
+            let got: Vec<_> = logs.iter().map(|e| e.log_id()).collect();
+            let want = [log_id_0::<C>(1, 5), log_id_0::<C>(1, 6)];
+
+            assert!(
+                !got.is_empty() && got.len() <= want.len(),
+                "expected a non-empty prefix of {want:?}, got: {got:?}"
+            );
+            assert_eq!(got, want[..got.len()], "expected a prefix of {want:?}");
         }
 
         Ok(())
