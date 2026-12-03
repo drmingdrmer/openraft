@@ -147,7 +147,14 @@ impl RaftNetworkV2<TypeConfig> for Network {
             return Err(StreamingError::Network(NetworkError::from_string(message)));
         }
 
-        let result: Result<SnapshotResponse, RaftError> = response.json().await.map_err(|e| NetworkError::new(&e))?;
+        // The receiver can send the headers before the JSON body, so `cancel` also stops the wait
+        // for the body, which the `soft_ttl()` deadline still bounds.
+        let decode = response.json::<Result<SnapshotResponse, RaftError>>();
+        let decoded = tokio::select! {
+            closed = &mut cancel => return Err(StreamingError::Closed(closed)),
+            decoded = decode => decoded,
+        };
+        let result = decoded.map_err(|e| NetworkError::new(&e))?;
         result.map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))
     }
 
