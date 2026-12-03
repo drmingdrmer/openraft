@@ -1,9 +1,25 @@
+use std::convert::Infallible;
 use std::fs;
 use std::future;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
+use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream;
+use http_body_util::BodyExt;
+use http_body_util::StreamBody;
+use hyper::Request;
+use hyper::Response;
+use hyper::body::Frame;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use openraft::NodeInfo;
 use openraft::async_runtime::WatchReceiver;
+use openraft::errors::ReplicationClosed;
 use openraft::network::RPCOption;
 use openraft::network::RaftNetworkFactory;
 use openraft::network::v2::RaftNetworkV2;
@@ -12,6 +28,7 @@ use openraft::type_config::TypeConfigExt;
 use raft_kv_rocksdb::TypeConfig;
 use raft_kv_rocksdb::network::NetworkFactory;
 use raft_kv_rocksdb::typ::Fatal;
+use raft_kv_rocksdb::typ::RaftError;
 use raft_kv_rocksdb::typ::Snapshot;
 use raft_kv_rocksdb::typ::SnapshotData;
 use raft_kv_rocksdb::typ::SnapshotMeta;
@@ -21,6 +38,7 @@ use raft_kv_rocksdb::typ::StoredMembership;
 use raft_kv_rocksdb::typ::StreamingError;
 use raft_kv_rocksdb::typ::Vote;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 use crate::node::Node;
 use crate::node::TIMEOUT;
@@ -173,6 +191,78 @@ fn test_sender_tells_local_reads_from_transport() -> anyhow::Result<()> {
             let result = network.full_snapshot(vote, snapshot, cancel, RPCOption::new(TIMEOUT)).await;
             let unreachable = matches!(result, Err(StreamingError::Unreachable(_)));
             assert!(unreachable, "{result:?}");
+        }
+
+        Ok(())
+    })
+}
+
+/// Cancelling a transfer stops the sender while it waits for the body of a reply whose headers
+/// have arrived.
+#[test]
+fn test_cancel_while_the_reply_body_is_pending() -> anyhow::Result<()> {
+    TypeConfig::run(async {
+        crate::util::init_observability();
+        let base_dir = tempfile::tempdir()?;
+        let meta = SnapshotMeta {
+            last_log_id: Some(log_id::<TypeConfig>(1, 1, 5)),
+            last_membership: StoredMembership::default(),
+        };
+        let vote = Vote::new_committed(1, 1);
+
+        tracing::info!("Serve a receiver that reads the whole checkpoint, then sends the headers and half the reply");
+        let (addr, received) = {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?.to_string();
+            let reply = serde_json::to_vec(&Ok::<_, RaftError>(SnapshotResponse::new(vote)))?;
+            let half = Bytes::copy_from_slice(&reply[..reply.len() / 2]);
+            let received = Arc::new(Notify::new());
+            let notify = received.clone();
+            tokio::spawn(async move {
+                let (connection, _) = listener.accept().await?;
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let half = half.clone();
+                    let notify = notify.clone();
+                    async move {
+                        request.into_body().collect().await?;
+                        notify.notify_one();
+                        let first = stream::once(future::ready(Ok::<_, Infallible>(Frame::data(half))));
+                        let body = StreamBody::new(first.chain(stream::pending()));
+                        Ok::<_, hyper::Error>(Response::new(body))
+                    }
+                });
+                http1::Builder::new().serve_connection(TokioIo::new(connection), service).await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            (addr, received)
+        };
+
+        let delay = Duration::from_millis(100);
+        tracing::info!(
+            addr,
+            ?delay,
+            "Cancel after the receiver reads the checkpoint, once the sender waits for the reply body"
+        );
+        {
+            let checkpoint = SnapshotData::new_empty(base_dir.path())?;
+            fs::write(checkpoint.db_path().join("a"), b"a")?;
+            let node = NodeInfo::new(&addr, &addr);
+            let mut network = NetworkFactory::new().new_client(2, &node).await;
+            let snapshot = Snapshot {
+                meta,
+                snapshot: checkpoint,
+            };
+            let closed = ReplicationClosed::new("cancelled while the reply body is pending");
+            let cancel = {
+                let closed = closed.clone();
+                async move {
+                    received.notified().await;
+                    tokio::time::sleep(delay).await;
+                    closed
+                }
+            };
+            let result = network.full_snapshot(vote, snapshot, cancel, RPCOption::new(TIMEOUT)).await;
+            assert_eq!(Err(StreamingError::Closed(closed)), result);
         }
 
         Ok(())
