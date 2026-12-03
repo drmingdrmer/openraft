@@ -19,6 +19,12 @@ use tonic::Code;
 use tonic::transport::Channel;
 use tracing_subscriber::EnvFilter;
 
+/// How long a node may take to start serving or to reach an expected state.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait before polling a node again.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 pub fn log_panic(panic: &PanicHookInfo) {
     let backtrace = { format!("{:?}", Backtrace::force_capture()) };
 
@@ -137,6 +143,27 @@ async fn connect(addr: &str) -> Result<AppServiceClient<Channel>, tonic::transpo
     Ok(AppServiceClient::new(channel))
 }
 
+/// Poll `probe` until it returns `Ok`, or fail after [`TIMEOUT`].
+///
+/// `probe` returns `Err` with what is still outstanding, such as the value a node serves
+/// instead of the expected one, so that a timeout names `what` and the last state seen.
+async fn wait_for<F, Fut>(what: &str, mut probe: F) -> anyhow::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let deadline = TypeConfig::now() + TIMEOUT;
+    loop {
+        let Err(outstanding) = probe().await else {
+            return Ok(());
+        };
+        if TypeConfig::now() >= deadline {
+            anyhow::bail!("timed out after {:?} waiting for {}: {}", TIMEOUT, what, outstanding);
+        }
+        TypeConfig::sleep(POLL_INTERVAL).await;
+    }
+}
+
 // --- Test ---
 
 /// Set up a cluster of 3 nodes.
@@ -180,8 +207,17 @@ async fn test_cluster_inner() -> anyhow::Result<()> {
         println!("raft app exit result: {:?}", x);
     });
 
-    // Wait for server to start up.
-    TypeConfig::sleep(Duration::from_millis(200)).await;
+    println!("=== wait for every node to serve gRPC requests");
+    {
+        for node_id in [1, 2, 3] {
+            wait_for(&format!("node {} to serve gRPC", node_id), || async move {
+                let mut client = connect(&get_addr(node_id)).await.map_err(|e| format!("connect: {:?}", e))?;
+                client.metrics(()).await.map_err(|status| format!("metrics: {}", status))?;
+                Ok(())
+            })
+            .await?;
+        }
+    }
 
     // Use the forwarding client that automatically retries on leader redirection.
     let mut client1 = GrpcClient::new(get_addr(1)).await?;
@@ -271,8 +307,6 @@ async fn test_cluster_inner() -> anyhow::Result<()> {
                 value: "bar".to_string(),
             })
             .await?;
-
-        TypeConfig::sleep(Duration::from_millis(500)).await;
     }
 
     // --- Write via a non-leader node (node 2).
@@ -289,23 +323,36 @@ async fn test_cluster_inner() -> anyhow::Result<()> {
                 value: "quux".to_string(),
             })
             .await?;
-
-        TypeConfig::sleep(Duration::from_millis(500)).await;
     }
 
     // --- Read from every node to verify replication.
+    //     A node serves `Get` from its local state machine, so poll each node until it has
+    //     applied both writes.
 
     println!("=== read `foo` and `qux` on every node");
     {
         for node_id in [1, 2, 3] {
-            println!("=== read on node {}", node_id);
-            let mut client = connect(&get_addr(node_id)).await?;
+            let client = connect(&get_addr(node_id)).await?;
 
-            let got_foo = client.get(pb::GetRequest { key: "foo".to_string() }).await?;
-            assert_eq!(Some("bar".to_string()), got_foo.into_inner().value);
-
-            let got_qux = client.get(pb::GetRequest { key: "qux".to_string() }).await?;
-            assert_eq!(Some("quux".to_string()), got_qux.into_inner().value);
+            for (key, want) in [("foo", "bar"), ("qux", "quux")] {
+                println!("=== read `{}` on node {}", key, node_id);
+                wait_for(&format!("node {} to serve {}={}", node_id, key, want), || {
+                    let mut client = client.clone();
+                    async move {
+                        let got = client
+                            .get(pb::GetRequest { key: key.to_string() })
+                            .await
+                            .map_err(|status| format!("get: {}", status))?;
+                        let value = got.into_inner().value;
+                        if value.as_deref() == Some(want) {
+                            Ok(())
+                        } else {
+                            Err(format!("got {:?}", value))
+                        }
+                    }
+                })
+                .await?;
+            }
         }
     }
 
@@ -318,16 +365,23 @@ async fn test_cluster_inner() -> anyhow::Result<()> {
             })
             .await?;
 
-        TypeConfig::sleep(Duration::from_millis(2_000)).await;
-
-        let metrics = client1.inner.metrics(()).await?.into_inner();
-        println!("=== metrics after change-membership to {{3}}: {:?}", metrics);
-        assert_eq!(
-            vec![pb::NodeIdSet {
-                node_ids: btreemap! { 3=>() }
-            }],
-            metrics.membership.unwrap().configs
-        );
+        let client3 = connect(&get_addr(3)).await?;
+        wait_for("node 3 to have membership {3}", || {
+            let mut client = client3.clone();
+            async move {
+                let metrics = client.metrics(()).await.map_err(|status| format!("metrics: {}", status))?.into_inner();
+                let configs = metrics.membership.map(|m| m.configs).unwrap_or_default();
+                let want = vec![pb::NodeIdSet {
+                    node_ids: btreemap! { 3=>() },
+                }];
+                if configs == want {
+                    Ok(())
+                } else {
+                    Err(format!("configs {:?}", configs))
+                }
+            }
+        })
+        .await?;
     }
 
     Ok(())
