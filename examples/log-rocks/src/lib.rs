@@ -64,17 +64,58 @@ where C: RaftTypeConfig
         let descriptors =
             ["meta", "logs"].into_iter().map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
         let db = DB::open_cf_descriptors(&options, db_path, descriptors).map_err(io::Error::other)?;
-        Ok(Self::new(Arc::new(db)))
+        Self::new(Arc::new(db))
     }
 
-    pub fn new(db: Arc<DB>) -> Self {
+    /// Creates a log store on `db`, which must have the `meta` and `logs` column families.
+    ///
+    /// Earlier versions of `purge()` recorded the purge point and deleted the purged entries in
+    /// two writes, so a crash between them could keep entries at or before the purge point. This
+    /// deletes such entries, so that no reader returns a purged entry.
+    pub fn new(db: Arc<DB>) -> Result<Self, io::Error> {
         db.cf_handle("meta").expect("column family `meta` not found");
         db.cf_handle("logs").expect("column family `logs` not found");
 
-        Self {
+        let store = Self {
             db,
             _p: Default::default(),
+        };
+        store.delete_purged_entries()?;
+        Ok(store)
+    }
+
+    /// Deletes the entries at or before the purge point, which an interrupted two-write purge of
+    /// an earlier version could leave.
+    ///
+    /// Afterwards the last entry, if any, is after the purge point. `purge()` now deletes the
+    /// entries in the batch that records the purge point, so this reads the first key and writes
+    /// nothing unless that key is at or before the purge point.
+    ///
+    /// The deletion needs no flush: a crash that loses it keeps the entries, and the next open
+    /// deletes them again.
+    fn delete_purged_entries(&self) -> Result<(), io::Error> {
+        let Some(purged) = self.get_meta::<meta::LastPurged>()? else {
+            return Ok(());
+        };
+
+        let first = {
+            let mut it = self.db.raw_iterator_cf(self.cf_logs());
+            it.seek_to_first();
+            match it.key() {
+                Some(key) => bin_to_id(key),
+                None => return it.status().map_err(read_logs_err),
+            }
+        };
+
+        if first > purged.index() {
+            return Ok(());
         }
+
+        // Delete `[0, purged]` as `[0, purged)` and `purged`: `purged + 1` overflows at `u64::MAX`.
+        let mut batch = WriteBatch::default();
+        batch.delete_range_cf(self.cf_logs(), id_to_bin(0), id_to_bin(purged.index()));
+        batch.delete_cf(self.cf_logs(), id_to_bin(purged.index()));
+        self.db.write(batch).map_err(|e| io::Error::other(e.to_string()))
     }
 
     fn cf_meta(&self) -> &ColumnFamily {
@@ -186,20 +227,11 @@ where C: RaftTypeConfig
 
         let last_purged_log_id = self.get_meta::<meta::LastPurged>()?;
 
-        // The last entry is the tail only when it is after the purge point. Earlier versions of
-        // `purge()` recorded the purge point and deleted the entries in two writes, so a crash
-        // between them can leave entries at or before the purge point. Those entries are purged,
-        // and the purge point is the tail. An entry after the purge point stays the tail even when
-        // its log ID is smaller than the purge point: Openraft refuses to start from such an
-        // inverted range.
-        let is_purged =
-            |log_id: &LogIdOf<C>| last_purged_log_id.as_ref().is_some_and(|purged| log_id.index() <= purged.index());
-
-        let last_log_id = match last_log_id {
-            Some(x) if !is_purged(&x) => Some(x),
-            // Either no entry was written, or every entry is purged.
-            _ => last_purged_log_id.clone(),
-        };
+        // `new()` and `purge()` delete every entry at or before the purge point, so the last entry,
+        // if any, is after it and is the tail, even when its log ID is smaller than the purge
+        // point: Openraft refuses to start from such an inverted range. Without an entry, the purge
+        // point is the tail.
+        let last_log_id = last_log_id.or_else(|| last_purged_log_id.clone());
 
         Ok(LogState {
             last_purged_log_id,
@@ -266,7 +298,7 @@ where C: RaftTypeConfig
 
         // Record the purge point and delete the entries in one atomic batch, so that a crash keeps
         // both or neither. Two separate writes can leave the purge point together with entries it
-        // covers, which `get_log_state()` must then ignore.
+        // covers, which `new()` must then delete.
         let purged = serde_json::to_vec(&log_id).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let mut batch = WriteBatch::default();
         batch.put_cf(self.cf_meta(), <meta::LastPurged as StoreMeta<C>>::KEY, purged);
