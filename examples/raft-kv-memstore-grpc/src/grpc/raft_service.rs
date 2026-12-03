@@ -102,8 +102,8 @@ impl RaftService for RaftServiceImpl {
     /// * `Ok(Response)` - Response indicating success/failure of the append operation
     /// * `Err(Status)` - Error status if the append operation fails
     ///
-    /// A request that lacks `vote` or `vote.leader_id` fails with `InvalidArgument` before it
-    /// reaches Raft.
+    /// A request that lacks `vote` or `vote.leader_id`, or holds an entry with both `app_data` and
+    /// `membership`, fails with `InvalidArgument` before it reaches Raft.
     ///
     /// # Protocol Details
     /// This implements the AppendEntries RPC from the Raft protocol.
@@ -211,9 +211,10 @@ impl RaftService for RaftServiceImpl {
     /// AppendEntries requests can be in-flight simultaneously.
     ///
     /// The input ends at the first request that the service fails to receive, such as one larger
-    /// than [`MAX_MESSAGE_SIZE`], or that lacks `vote` or `vote.leader_id`, which fails with
-    /// `InvalidArgument` and never reaches Raft. The response stream then ends with that error,
-    /// after the responses to the requests before it.
+    /// than [`MAX_MESSAGE_SIZE`], or that lacks `vote` or `vote.leader_id` or holds an entry with
+    /// both `app_data` and `membership`, which fails with `InvalidArgument` and never reaches Raft.
+    /// The response stream then ends with that error, after the responses to the requests before
+    /// it.
     async fn stream_append(
         &self,
         request: Request<Streaming<pb::AppendEntriesRequest>>,
@@ -223,7 +224,7 @@ impl RaftService for RaftServiceImpl {
         let input = request.into_inner();
 
         // Convert pb stream to openraft AppendEntriesRequest stream, ending it at the first failed
-        // receive or incomplete request, whose error goes to `input_error_rx`. `Streaming` is not
+        // receive or invalid request, whose error goes to `input_error_rx`. `Streaming` is not
         // safe to poll past an error: after a message over the size limit, it reads the rest of
         // that message as new messages, then returns an EOF error on every poll.
         let (input_error_tx, input_error_rx) = oneshot::channel::<Status>();
