@@ -16,6 +16,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use openraft::RaftTypeConfig;
+use openraft::errors::RaftError;
 use openraft::errors::decompose::DecomposeResult;
 use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::SnapshotDataOf;
@@ -108,27 +109,44 @@ where
     SM: SnapshotReceiverFactory<C, SnapshotReceiver = SnapshotDataOf<C, SM>>,
     SnapshotDataOf<C, SM>: AsyncWrite + AsyncSeek + Unpin,
 {
-    // Every route answers with a serialized `Result<Resp, Err>`, splitting the
-    // API error out of `RaftError` so the body matches what `Network` decodes.
-    // A fatal error leaves the node unusable, so there is nothing to reply with.
     match path {
         "/append" => {
             let req = serde_json::from_slice(&body).map_err(bad_request)?;
 
             let result = raft.append_entries(req).await.map(AppendEntriesResponse::from);
-            Ok(json_response(&result.decompose().unwrap()))
+            Ok(rpc_response("append_entries", result))
         }
         "/snapshot" => {
             let req = serde_json::from_slice(&body).map_err(bad_request)?;
 
-            Ok(json_response(&raft.install_snapshot(req).await.decompose().unwrap()))
+            Ok(rpc_response("install_snapshot", raft.install_snapshot(req).await))
         }
         "/vote" => {
             let req = serde_json::from_slice(&body).map_err(bad_request)?;
 
-            Ok(json_response(&raft.vote(req).await.decompose().unwrap()))
+            Ok(rpc_response("vote", raft.vote(req).await))
         }
         _ => Err(error_response(StatusCode::NOT_FOUND, "not found")),
+    }
+}
+
+/// Answers the Raft operation `op` with the serialized `Result<R, E>` that `Network` decodes,
+/// after splitting the API error `E` out of `RaftError`.
+///
+/// A fatal error means the Raft node has stopped and has no result to send. It is logged with `op`
+/// and answered with HTTP 500, whose plain-text body `Network` reports as a network error.
+fn rpc_response<C, R, E>(op: &str, result: Result<R, RaftError<C, E>>) -> Response<Full<Bytes>>
+where
+    C: RaftTypeConfig,
+    R: Serialize,
+    E: Serialize,
+{
+    match result.decompose() {
+        Ok(res) => json_response(&res),
+        Err(fatal) => {
+            log::error!("{}: Raft returned a fatal error: {}", op, fatal);
+            internal_server_error(fatal)
+        }
     }
 }
 
@@ -156,4 +174,69 @@ fn response(status: StatusCode, content_type: &'static str, body: Bytes) -> Resp
     *resp.status_mut() = status;
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use openraft::errors::Fatal;
+    use openraft::impls::Vote;
+    use openraft_legacy::prelude::InstallSnapshotError;
+    use openraft_legacy::prelude::InstallSnapshotResponse;
+    use openraft_legacy::prelude::SnapshotMismatch;
+
+    use super::*;
+
+    openraft::declare_raft_types!(TestConfig);
+
+    /// The envelope `Network` decodes from an `install_snapshot` reply.
+    type SnapshotEnvelope = Result<InstallSnapshotResponse<TestConfig>, InstallSnapshotError>;
+
+    /// Map `result` as the `/snapshot` route does, and return the response status, content type,
+    /// and body.
+    async fn snapshot_reply(
+        result: Result<InstallSnapshotResponse<TestConfig>, RaftError<TestConfig, InstallSnapshotError>>,
+    ) -> (StatusCode, HeaderValue, Bytes) {
+        let response = rpc_response("install_snapshot", result);
+        let status = response.status();
+        let content_type = response.headers()[header::CONTENT_TYPE].clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, content_type, body)
+    }
+
+    #[tokio::test]
+    async fn reply_is_sent_as_ok_envelope() {
+        let reply = InstallSnapshotResponse { vote: Vote::new(3, 1) };
+
+        let (status, content_type, body) = snapshot_reply(Ok(reply)).await;
+
+        assert_eq!(StatusCode::OK, status);
+        assert_eq!("application/json", content_type);
+        let envelope: SnapshotEnvelope = serde_json::from_slice(&body).unwrap();
+        assert_eq!(Ok(InstallSnapshotResponse { vote: Vote::new(3, 1) }), envelope);
+    }
+
+    #[tokio::test]
+    async fn api_error_is_sent_as_err_envelope() {
+        let mismatch = SnapshotMismatch {
+            expect: ("s1", 0).into(),
+            got: ("s1", 10).into(),
+        };
+        let result = Err(RaftError::APIError(InstallSnapshotError::from(mismatch.clone())));
+
+        let (status, content_type, body) = snapshot_reply(result).await;
+
+        assert_eq!(StatusCode::OK, status);
+        assert_eq!("application/json", content_type);
+        let envelope: SnapshotEnvelope = serde_json::from_slice(&body).unwrap();
+        assert_eq!(Err(InstallSnapshotError::SnapshotMismatch(mismatch)), envelope);
+    }
+
+    #[tokio::test]
+    async fn fatal_error_is_sent_as_internal_server_error() {
+        let (status, content_type, body) = snapshot_reply(Err(RaftError::Fatal(Fatal::Stopped))).await;
+
+        assert_eq!(StatusCode::INTERNAL_SERVER_ERROR, status);
+        assert_eq!("text/plain; charset=utf-8", content_type);
+        assert_eq!("raft stopped", body);
+    }
 }
