@@ -308,10 +308,11 @@ fn test_append_entries_conflict() -> anyhow::Result<()> {
     // This request will replace the effective membership.
     // committed is greater than entries.
     // It is no longer a member, change to learner
+    // The sender is the term-3 leader that authored the membership entry.
     let mut eng = eng();
 
     let resp = eng.append_entries(
-        &Vote::new_committed(2, 1),
+        &Vote::new_committed(3, 1),
         LogSegment::new(Some(log_id(1, 1, 1)), vec![
             blank_ent::<UTConfig>(1, 1, 2),
             EntryOf::<UTConfig>::new_membership(log_id(3, 1, 3), m34()),
@@ -327,7 +328,7 @@ fn test_append_entries_conflict() -> anyhow::Result<()> {
         ],
         eng.state.log_ids.key_log_ids()
     );
-    assert_eq!(Vote::new_committed(2, 1), *eng.state.vote_ref());
+    assert_eq!(Vote::new_committed(3, 1), *eng.state.vote_ref());
     assert_eq!(Some(&log_id(3, 1, 3)), eng.state.last_log_id());
     assert_eq!(
         MembershipState::new(
@@ -341,13 +342,13 @@ fn test_append_entries_conflict() -> anyhow::Result<()> {
         vec![
             Command::FailPendingReads,
             Command::SaveVote {
-                vote: Vote::new_committed(2, 1)
+                vote: Vote::new_committed(3, 1)
             },
             Command::TruncateLog {
                 after: Some(log_id(1, 1, 2))
             },
             Command::AppendEntries {
-                committed_vote: Vote::new(2, 1).to_committed(),
+                committed_vote: Vote::new(3, 1).to_committed(),
                 entries: Batch::of([EntryOf::<UTConfig>::new_membership(log_id(3, 1, 3), m34())])
             },
         ],
