@@ -119,6 +119,13 @@ let app_server = app_http::Server::new(app)
     .run(api_addr);
 ```
 
+A handler that can fail in a way no typed reply describes, such as a read whose
+storage fails, returns `Result<Resp, Err>` with any `Err` that implements
+`Display`, and is registered with `post_fallible()`. The route sends the JSON of
+`Resp`, and answers an `Err` with `500 Internal Server Error` and its message.
+[`raft-kv-rocksdb`](../raft-kv-rocksdb/) registers its reads this way, so a read
+gets a server error when Raft has stopped or RocksDB fails it.
+
 ## Client
 
 `Client` sends requests to an application server and updates its target when an

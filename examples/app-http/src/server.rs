@@ -138,6 +138,26 @@ where D: Send + Sync + 'static
         self
     }
 
+    /// Add a POST route whose handler may fail with no reply to send, for example because a
+    /// storage read failed.
+    ///
+    /// The body of a reply is the JSON of `Resp`, the same as a [`Self::post`] route sends, so
+    /// `Resp` is usually the `Result<T, E>` that the client decodes. An `Err` of the handler is
+    /// answered with `500 Internal Server Error` and the error's message.
+    #[since(version = "0.10.3")]
+    pub fn post_fallible<Req, Resp, Err, Fut, F>(mut self, path: impl Into<String>, handler: F) -> Self
+    where
+        Req: DeserializeOwned + Send + 'static,
+        Resp: Serialize + Send + 'static,
+        Err: Display + Send + 'static,
+        Fut: Future<Output = Result<Resp, Err>> + Send + 'static,
+        F: Fn(Arc<D>, Req) -> Fut + Send + Sync + 'static,
+    {
+        let route = wrap(self.app.clone(), handler, fallible_response);
+        Arc::make_mut(&mut self.routes).insert((Method::POST, normalize_path(path)), route);
+        self
+    }
+
     #[since(
         version = "0.10.3",
         change = "answer 413 to a request body larger than `max_body_size()`"
@@ -225,6 +245,18 @@ where
     match result.decompose() {
         Ok(reply) => json_response(&reply),
         Err(fatal) => internal_server_error(format!("Raft stopped: {fatal}")),
+    }
+}
+
+/// Answer an error with a server error, and a reply with its JSON.
+fn fallible_response<Resp, Err>(result: Result<Resp, Err>) -> Response<Full<Bytes>>
+where
+    Resp: Serialize,
+    Err: Display,
+{
+    match result {
+        Ok(reply) => json_response(&reply),
+        Err(e) => internal_server_error(e),
     }
 }
 
@@ -473,5 +505,24 @@ mod tests {
         assert_eq!(StatusCode::OK, status);
         let expected: ReadResult = Err(LinearizableReadError::ForwardToLeader(ForwardToLeader::empty()));
         assert_eq!(serde_json::to_vec(&expected).unwrap(), body.as_ref());
+    }
+
+    #[tokio::test]
+    async fn fallible_routes_answer_an_error_with_a_server_error() {
+        let server = Server::new(Arc::new(())).post_fallible("/read", |_app: Arc<()>, key: String| async move {
+            match key.as_str() {
+                "broken" => Err("the read failed"),
+                _ => Ok(Ok::<_, LinearizableReadError<C>>(key)),
+            }
+        });
+
+        let (status, body) = call(&server, Method::POST, "/read", r#""value""#).await;
+        assert_eq!(StatusCode::OK, status);
+        let expected: ReadResult = Ok("value".to_string());
+        assert_eq!(serde_json::to_vec(&expected).unwrap(), body.as_ref());
+
+        let (status, body) = call(&server, Method::POST, "/read", r#""broken""#).await;
+        assert_eq!(StatusCode::INTERNAL_SERVER_ERROR, status);
+        assert_eq!(b"the read failed".as_slice(), body.as_ref());
     }
 }
