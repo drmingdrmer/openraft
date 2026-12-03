@@ -1331,8 +1331,8 @@ where
         Ok(())
     }
 
-    /// Test that a LogReader obtained before writing new entries can still read newly written
-    /// entries.
+    /// Test that a LogReader obtained before writing new entries reads them as soon as
+    /// [`RaftLogStorage::append`] returns, before the storage reports the flush.
     pub async fn log_reader_reads_new_entries(mut store: LS, mut sm: SM) -> Result<(), io::Error> {
         tracing::info!("--- get log reader, then write entries, reader should see new entries");
 
@@ -1348,20 +1348,32 @@ where
         assert_eq!(entries[0].log_id(), log_id_0::<C>(0, 0));
         assert_eq!(entries[1].log_id(), log_id_0::<C>(1, 1));
 
-        // Write more entries AFTER getting the reader
-        append(&mut store, [
-            blank_ent_0::<C>(1, 2),
-            blank_ent_0::<C>(1, 3),
-            blank_ent_0::<C>(2, 4),
-        ])
-        .await?;
+        tracing::info!("--- append [2, 5) after getting the reader, read them before waiting for the flush");
+        {
+            let (tx, rx) = C::oneshot();
 
-        // The same reader should be able to read the newly written entries
-        let entries = reader.try_get_log_entries(2..5).await?;
-        assert_eq!(3, entries.len());
-        assert_eq!(entries[0].log_id(), log_id_0::<C>(1, 2));
-        assert_eq!(entries[1].log_id(), log_id_0::<C>(1, 3));
-        assert_eq!(entries[2].log_id(), log_id_0::<C>(2, 4));
+            store
+                .append(
+                    [blank_ent_0::<C>(1, 2), blank_ent_0::<C>(1, 3), blank_ent_0::<C>(2, 4)],
+                    IOFlushed::signal(tx),
+                )
+                .await?;
+
+            // `append()` returned: the entries must be readable, while the flush may still be in
+            // progress or may already be reported.
+            let entries = reader.try_get_log_entries(2..5).await?;
+            assert_eq!(3, entries.len());
+            assert_eq!(entries[0].log_id(), log_id_0::<C>(1, 2));
+            assert_eq!(entries[1].log_id(), log_id_0::<C>(1, 3));
+            assert_eq!(entries[2].log_id(), log_id_0::<C>(2, 4));
+
+            match rx.await {
+                Ok(flushed) => flushed?,
+                Err(_closed) => {
+                    panic!("RaftLogStorage::append() dropped the IOFlushed callback without calling io_completed()")
+                }
+            }
+        }
 
         // Also verify reading the full range works
         let all_entries = reader.try_get_log_entries(0..5).await?;
