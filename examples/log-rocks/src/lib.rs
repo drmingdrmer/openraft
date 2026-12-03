@@ -280,14 +280,22 @@ where C: RaftTypeConfig
     async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> Result<(), io::Error> {
         tracing::debug!("truncate_after: ({:?}, +oo)", last_log_id);
 
+        // The suffix starts at the index after `last_log_id`. No index follows `u64::MAX`, so
+        // there is no suffix to delete after it.
         let start_index = match last_log_id {
-            Some(log_id) => log_id.index() + 1,
+            Some(log_id) => match log_id.index().checked_add(1) {
+                Some(index) => index,
+                None => return Ok(()),
+            },
             None => 0,
         };
 
-        let from = id_to_bin(start_index);
-        let to = id_to_bin(u64::MAX);
-        self.db.delete_range_cf(self.cf_logs(), &from, &to).map_err(|e| io::Error::other(e.to_string()))?;
+        // Delete `[start_index, u64::MAX]` as `[start_index, u64::MAX)` and `u64::MAX`, in one
+        // batch: a range deletion excludes its end key, and no key follows `u64::MAX`.
+        let mut batch = WriteBatch::default();
+        batch.delete_range_cf(self.cf_logs(), id_to_bin(start_index), id_to_bin(u64::MAX));
+        batch.delete_cf(self.cf_logs(), id_to_bin(u64::MAX));
+        self.db.write(batch).map_err(|e| io::Error::other(e.to_string()))?;
 
         // Truncating does not need to be persisted.
         Ok(())
@@ -299,10 +307,14 @@ where C: RaftTypeConfig
         // Record the purge point and delete the entries in one atomic batch, so that a crash keeps
         // both or neither. Two separate writes can leave the purge point together with entries it
         // covers, which `new()` must then delete.
+        //
+        // Delete `[0, index]` as `[0, index)` and `index`: `index + 1` overflows at `u64::MAX`.
+        let index = log_id.index();
         let purged = serde_json::to_vec(&log_id).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let mut batch = WriteBatch::default();
         batch.put_cf(self.cf_meta(), <meta::LastPurged as StoreMeta<C>>::KEY, purged);
-        batch.delete_range_cf(self.cf_logs(), id_to_bin(0), id_to_bin(log_id.index() + 1));
+        batch.delete_range_cf(self.cf_logs(), id_to_bin(0), id_to_bin(index));
+        batch.delete_cf(self.cf_logs(), id_to_bin(index));
         self.db.write(batch).map_err(|e| io::Error::other(e.to_string()))?;
 
         // Purging does not need to be persistent: a crash that loses the batch brings back the

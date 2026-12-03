@@ -277,6 +277,70 @@ fn test_purge_below_at_and_beyond_the_tail() {
     });
 }
 
+/// Truncating deletes the entry at `u64::MAX` with the rest of the suffix, and truncating after
+/// `u64::MAX` deletes nothing, because no index follows it.
+#[test]
+fn test_truncate_after_at_u64_max() {
+    TypeConfig::run(async {
+        let temp_dir = TempDir::new().unwrap();
+        let mut store = RocksLogStore::<TypeConfig>::open(temp_dir.path()).unwrap();
+        let max = u64::MAX;
+        append(&mut store, 1, [1, 2, max - 1, max]).await;
+
+        tracing::info!("--- truncate after index u64::MAX: no index follows it, every entry remains");
+        {
+            store.truncate_after(Some(log_id_1(1, max))).await.unwrap();
+            assert_eq!(vec![1, 2, max - 1, max], read_indexes(&mut store, ..).await);
+        }
+
+        tracing::info!("--- truncate after index 1: entries 2, u64::MAX - 1 and u64::MAX are deleted");
+        {
+            store.truncate_after(Some(log_id_1(1, 1))).await.unwrap();
+            assert_eq!(vec![1], read_indexes(&mut store, ..).await);
+            assert_eq!(Vec::<u64>::new(), read_indexes(&mut store, max..=max).await);
+        }
+
+        tracing::info!("--- truncate every entry: entries 1, u64::MAX - 1 and u64::MAX are deleted");
+        {
+            append(&mut store, 1, [max - 1, max]).await;
+            store.truncate_after(None).await.unwrap();
+            assert_eq!(Vec::<u64>::new(), read_indexes(&mut store, ..).await);
+            assert_eq!(log_state(None, None), store.get_log_state().await.unwrap());
+        }
+    });
+}
+
+/// A purge through `u64::MAX - 1` keeps the entry at `u64::MAX`, and a purge through `u64::MAX`
+/// deletes it, so a new reader returns no entry.
+#[test]
+fn test_purge_through_u64_max() {
+    TypeConfig::run(async {
+        let temp_dir = TempDir::new().unwrap();
+        let mut store = RocksLogStore::<TypeConfig>::open(temp_dir.path()).unwrap();
+        let max = u64::MAX;
+        append(&mut store, 1, [max - 2, max - 1, max]).await;
+
+        tracing::info!("--- purge through index u64::MAX - 1: only the entry at u64::MAX remains");
+        {
+            store.purge(log_id_1(1, max - 1)).await.unwrap();
+            let want = log_state(Some(log_id_1(1, max - 1)), Some(log_id_1(1, max)));
+            assert_eq!(want, store.get_log_state().await.unwrap());
+            assert_eq!(vec![max], read_indexes(&mut store, ..).await);
+        }
+
+        tracing::info!("--- purge through index u64::MAX: a new reader returns no entry");
+        {
+            store.purge(log_id_1(1, max)).await.unwrap();
+            let want = log_state(Some(log_id_1(1, max)), Some(log_id_1(1, max)));
+            assert_eq!(want, store.get_log_state().await.unwrap());
+
+            let mut reader = store.get_log_reader().await;
+            assert_eq!(Vec::<u64>::new(), read_indexes(&mut reader, ..).await);
+            assert_eq!(Vec::<u64>::new(), read_indexes(&mut reader, max..=max).await);
+        }
+    });
+}
+
 /// Earlier versions of `purge()` wrote the purge point, then deleted the entries in a second
 /// write. Opening a store that a crash between the two writes left deletes the entries at or
 /// before the purge point: `get_log_state()` and a new reader agree on the purged prefix, and an
