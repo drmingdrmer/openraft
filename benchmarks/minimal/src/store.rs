@@ -629,23 +629,31 @@ impl RaftStateMachine<TypeConfig> for Arc<StateMachineStore> {
         meta: &SnapshotMetaOf<TypeConfig>,
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
-        let new_snapshot = StoredSnapshot {
-            meta: meta.clone(),
-            data: snapshot_bytes(snapshot),
-        };
+        let mut data = snapshot_bytes(snapshot);
 
         // Update the state machine.
         {
-            let mut new_sm: StateMachine = serde_json::from_slice(&new_snapshot.data).map_err(io::Error::other)?;
+            let mut new_sm: StateMachine = serde_json::from_slice(&data).map_err(io::Error::other)?;
             check_snapshot_meta(&new_sm, meta)?;
-            if let Some(profile) = &self.profile {
-                new_sm.trim_profile_ids(profile.duplicate_capacity);
+            let trimmed = match &self.profile {
+                Some(profile) => new_sm.trim_profile_ids(profile.duplicate_capacity),
+                None => false,
+            };
+            if trimmed {
+                // Cache the history this state machine retained, the one its own build would
+                // encode, so that a forwarded snapshot and a rebuilt one carry the same IDs.
+                let encoded = serde_json::to_vec(&new_sm).map_err(io::Error::other)?;
+                data = compact_snapshot_bytes(encoded);
             }
             let mut sm = self.sm.write().await;
             *sm = new_sm;
         }
 
         // Update current snapshot.
+        let new_snapshot = StoredSnapshot {
+            meta: meta.clone(),
+            data,
+        };
         let mut current_snapshot = self.current_snapshot.write().await;
         *current_snapshot = Some(new_snapshot);
         Ok(())
