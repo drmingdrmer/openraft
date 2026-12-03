@@ -22,15 +22,11 @@ fn test_membership() {
 }
 
 async fn test_membership_inner() -> anyhow::Result<()> {
-    util::spawn_nodes(PORT_BASE);
-    TypeConfig::sleep(Duration::from_millis(1_000)).await;
-
-    let leader = Client::<TypeConfig>::new(1, util::api_addr(PORT_BASE, 1));
+    util::spawn_nodes(PORT_BASE).await?;
 
     // --- Initialize node 1 as a single-voter cluster.
     println!("=== init single-node cluster {{1}}");
-    leader.init().await??;
-    TypeConfig::sleep(Duration::from_millis(200)).await;
+    let leader = util::init_leader(PORT_BASE).await?;
 
     let metrics = leader.metrics().await?;
     assert_eq!(
