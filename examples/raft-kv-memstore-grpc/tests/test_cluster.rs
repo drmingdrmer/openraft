@@ -164,6 +164,28 @@ where
     }
 }
 
+/// Tell whether node `node_id` leads and has committed a log entry of its own term, from the
+/// `Display` form of its `RaftMetrics`, which the `Metrics` RPC returns as `other_metrics`.
+///
+/// A new leader rejects a membership change, `add_learner()` included, with
+/// `UncommittedLeaderLog` until it commits an entry of its own term, and its metrics name it
+/// leader before that commit. `pb::LeaderId` commits as its term alone and allows one leader per
+/// term, so a committed log ID of the current term is an entry of this leader.
+///
+/// The form reads `Metrics{id:1, Leader, term:1, vote:<T1-N1:Q>, ..., cluster_committed:1.1,
+/// ..., leader:1(quorum_acked_time:...), ...}`, and a committed log ID shows as `<term>.<index>`.
+fn leader_log_committed(metrics: &str, node_id: u64) -> bool {
+    fn field<'a>(metrics: &'a str, name: &str) -> Option<&'a str> {
+        metrics.split(", ").find_map(|f| f.strip_prefix(name)?.strip_prefix(':'))
+    }
+
+    let leader = field(metrics, "leader").and_then(|v| v.split('(').next());
+    let term = field(metrics, "term");
+    let committed_term = field(metrics, "cluster_committed").and_then(|log_id| log_id.split_once('.')).map(|(t, _)| t);
+
+    leader == Some(node_id.to_string().as_str()) && term.is_some() && committed_term == term
+}
+
 // --- Test ---
 
 /// Set up a cluster of 3 nodes.
@@ -237,6 +259,25 @@ async fn test_cluster_inner() -> anyhow::Result<()> {
 
         let metrics = client1.inner.metrics(()).await?.into_inner();
         println!("=== metrics after init: {:?}", metrics);
+    }
+
+    println!(
+        "=== wait until node 1 leads and commits an entry of its own term; until then it rejects add-learner with UncommittedLeaderLog"
+    );
+    {
+        let client = client1.inner.clone();
+        wait_for("node 1 to lead and commit an entry of its own term", || {
+            let mut client = client.clone();
+            async move {
+                let metrics = client.metrics(()).await.map_err(|status| format!("metrics: {}", status))?.into_inner();
+                if leader_log_committed(&metrics.other_metrics, 1) {
+                    Ok(())
+                } else {
+                    Err(format!("last metrics: {}", metrics.other_metrics))
+                }
+            }
+        })
+        .await?;
     }
 
     println!(
