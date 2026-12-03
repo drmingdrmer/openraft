@@ -70,7 +70,11 @@ impl App {
                 _ => panic!("unknown path: {}", path),
             };
 
-            response_tx.send(res).unwrap();
+            // A caller that stopped waiting has dropped its receiver. That ends only its own
+            // request, so discard the response and keep serving the inbox.
+            if response_tx.send(res).is_err() {
+                tracing::debug!("node {}: discard the {} response: its caller is gone", self.id, path);
+            }
         }
     }
 }
