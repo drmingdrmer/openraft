@@ -1,21 +1,21 @@
 //! Streaming state for receiving snapshot chunks.
 
 use std::io::SeekFrom;
-use std::marker::PhantomData;
 
 use openraft::ErrorSubject;
 use openraft::ErrorVerb;
 use openraft::OptionalSend;
 use openraft::RaftTypeConfig;
-use openraft::SnapshotId;
 use openraft::StorageError;
 use openraft::errors::RaftError;
+use openraft::type_config::alias::SnapshotOf;
 use openraft_macros::since;
 use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
 
 use crate::network_v1::InstallSnapshotError;
 use crate::network_v1::InstallSnapshotRequest;
+use crate::network_v1::SnapshotMeta;
 use crate::network_v1::SnapshotMismatch;
 use crate::network_v1::SnapshotSegmentId;
 
@@ -41,13 +41,13 @@ where
     /// start of each one until the write of the chunk succeeds.
     position: Option<u64>,
 
-    /// The ID of the snapshot being written.
-    snapshot_id: SnapshotId,
+    /// The metadata of the first chunk: the transfer id and the snapshot's Raft metadata.
+    ///
+    /// The finished snapshot is installed with this metadata.
+    meta: SnapshotMeta<C>,
 
     /// A handle to the snapshot writer.
     snapshot_data: SD,
-
-    _phantom: PhantomData<fn() -> C>,
 }
 
 impl<C, SD> Streaming<C, SD>
@@ -55,25 +55,20 @@ where
     C: RaftTypeConfig,
     SD: OptionalSend + 'static,
 {
+    /// Start a transfer with the metadata of its first chunk.
     #[since(version = "0.10.0")]
-    pub fn new(snapshot_id: SnapshotId, snapshot_data: SD) -> Self {
+    pub fn new(meta: SnapshotMeta<C>, snapshot_data: SD) -> Self {
         Self {
             received: 0,
             position: Some(0),
-            snapshot_id,
+            meta,
             snapshot_data,
-            _phantom: PhantomData,
         }
     }
 
-    /// Get the snapshot ID for this streaming snapshot.
-    pub fn snapshot_id(&self) -> &SnapshotId {
-        &self.snapshot_id
-    }
-
-    /// Consumes the `Streaming` and returns the snapshot data.
-    pub fn into_snapshot_data(self) -> SD {
-        self.snapshot_data
+    /// The metadata recorded from the first chunk of this transfer.
+    pub fn meta(&self) -> &SnapshotMeta<C> {
+        &self.meta
     }
 }
 
@@ -82,7 +77,8 @@ where
     C: RaftTypeConfig,
     SD: tokio::io::AsyncWrite + tokio::io::AsyncSeek + Unpin + OptionalSend + 'static,
 {
-    /// Complete writes and return a handle positioned at the start of the snapshot.
+    /// Complete writes and return the snapshot: the Raft metadata of the first chunk, and a
+    /// handle positioned at the start of the received bytes.
     ///
     /// `req` is the final chunk, which `receive_chunk()` has written, and its end is the snapshot
     /// length. If bytes were received past that end, the handle holds more than the snapshot: the
@@ -91,18 +87,21 @@ where
     pub(crate) async fn finish(
         mut self,
         req: &InstallSnapshotRequest<C>,
-    ) -> Result<SD, RaftError<C, InstallSnapshotError>> {
+    ) -> Result<SnapshotOf<C, SD>, RaftError<C, InstallSnapshotError>> {
         let len = req.offset + req.data.len() as u64;
         if len != self.received {
             return Err(self.mismatch(0, req.offset));
         }
 
+        let signature = self.meta.signature();
         let snapshot_error =
-            |verb, error| StorageError::from_io_error(ErrorSubject::Snapshot(Some(req.meta.signature())), verb, error);
+            |verb, error| StorageError::from_io_error(ErrorSubject::Snapshot(Some(signature.clone())), verb, error);
         self.snapshot_data.shutdown().await.map_err(|error| snapshot_error(ErrorVerb::Write, error))?;
         self.snapshot_data.rewind().await.map_err(|error| snapshot_error(ErrorVerb::Seek, error))?;
-        let data = self.into_snapshot_data();
-        Ok(data)
+        Ok(SnapshotOf::<C, SD> {
+            meta: self.meta.into_meta(),
+            snapshot: self.snapshot_data,
+        })
     }
 
     /// Receive a single chunk of snapshot data.
@@ -155,11 +154,11 @@ where
     fn mismatch(&self, expect: u64, got: u64) -> RaftError<C, InstallSnapshotError> {
         RaftError::APIError(InstallSnapshotError::SnapshotMismatch(SnapshotMismatch {
             expect: SnapshotSegmentId {
-                id: self.snapshot_id.clone(),
+                id: self.meta.snapshot_id.clone(),
                 offset: expect,
             },
             got: SnapshotSegmentId {
-                id: self.snapshot_id.clone(),
+                id: self.meta.snapshot_id.clone(),
                 offset: got,
             },
         }))

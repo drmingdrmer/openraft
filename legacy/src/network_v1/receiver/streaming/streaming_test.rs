@@ -19,11 +19,16 @@ openraft::declare_raft_types!(TestConfig);
 
 const TRANSFER: &str = "transfer";
 
+/// The metadata that every chunk of the transfer `TRANSFER` carries.
+fn transfer_meta() -> SnapshotMeta<TestConfig> {
+    SnapshotMeta::new(SnapshotMetaOf::<TestConfig>::default(), TRANSFER.to_string())
+}
+
 /// A chunk of the transfer `TRANSFER`.
 fn chunk(offset: u64, data: &str, done: bool) -> InstallSnapshotRequest<TestConfig> {
     InstallSnapshotRequest {
         vote: VoteOf::<TestConfig>::new(1, 1),
-        meta: SnapshotMeta::new(SnapshotMetaOf::<TestConfig>::default(), TRANSFER.to_string()),
+        meta: transfer_meta(),
         offset,
         data: data.as_bytes().to_vec(),
         done,
@@ -89,11 +94,11 @@ fn received_file_reads_from_the_beginning() {
             data: b"complete snapshot".to_vec(),
             done: true,
         };
-        let mut streaming = Streaming::<TestConfig, _>::new("transfer".to_string(), file);
+        let mut streaming = Streaming::<TestConfig, _>::new(request.meta.clone(), file);
         streaming.receive_chunk(&request).await.unwrap();
         let mut installed = streaming.finish(&request).await.unwrap();
         let mut actual = Vec::new();
-        installed.read_to_end(&mut actual).await.unwrap();
+        installed.snapshot.read_to_end(&mut actual).await.unwrap();
         assert_eq!(actual, request.data);
     });
 }
@@ -102,7 +107,7 @@ fn received_file_reads_from_the_beginning() {
 #[test]
 fn resent_chunks_keep_the_original_bytes() {
     TestConfig::run(async {
-        let mut streaming = Streaming::<TestConfig, _>::new(TRANSFER.to_string(), Cursor::new(Vec::new()));
+        let mut streaming = Streaming::<TestConfig, _>::new(transfer_meta(), Cursor::new(Vec::new()));
 
         tracing::info!("send two chunks, resend the first, then restart from offset 0");
         for req in [
@@ -122,7 +127,10 @@ fn resent_chunks_keep_the_original_bytes() {
             let done = streaming.receive_chunk(&last).await.unwrap();
             assert!(done);
             let installed = streaming.finish(&last).await.unwrap();
-            assert_eq!(b"first second final".as_slice(), installed.get_ref().as_slice());
+            assert_eq!(
+                b"first second final".as_slice(),
+                installed.snapshot.get_ref().as_slice()
+            );
         }
     });
 }
@@ -136,7 +144,7 @@ fn chunk_retried_after_a_cancelled_write_lands_at_its_offset() {
             inner: Cursor::new(Vec::new()),
             budget: "first sec".len(),
         };
-        let mut streaming = Streaming::<TestConfig, _>::new(TRANSFER.to_string(), writer);
+        let mut streaming = Streaming::<TestConfig, _>::new(transfer_meta(), writer);
         let second = chunk(6, "second ", false);
 
         tracing::info!(
@@ -160,7 +168,10 @@ fn chunk_retried_after_a_cancelled_write_lands_at_its_offset() {
             let last = chunk(13, "final", true);
             streaming.receive_chunk(&last).await.unwrap();
             let installed = streaming.finish(&last).await.unwrap();
-            assert_eq!(b"first second final".as_slice(), installed.inner.get_ref().as_slice());
+            assert_eq!(
+                b"first second final".as_slice(),
+                installed.snapshot.inner.get_ref().as_slice()
+            );
         }
     });
 }
@@ -170,7 +181,7 @@ fn chunk_retried_after_a_cancelled_write_lands_at_its_offset() {
 #[test]
 fn chunk_past_the_received_bytes_is_a_mismatch() {
     TestConfig::run(async {
-        let mut streaming = Streaming::<TestConfig, _>::new(TRANSFER.to_string(), Cursor::new(Vec::new()));
+        let mut streaming = Streaming::<TestConfig, _>::new(transfer_meta(), Cursor::new(Vec::new()));
         streaming.receive_chunk(&chunk(0, "first ", false)).await.unwrap();
 
         tracing::info!(received = 6, offset = 13, "skip the second chunk");
@@ -186,7 +197,10 @@ fn chunk_past_the_received_bytes_is_a_mismatch() {
             let last = chunk(13, "final", true);
             streaming.receive_chunk(&last).await.unwrap();
             let installed = streaming.finish(&last).await.unwrap();
-            assert_eq!(b"first second final".as_slice(), installed.get_ref().as_slice());
+            assert_eq!(
+                b"first second final".as_slice(),
+                installed.snapshot.get_ref().as_slice()
+            );
         }
     });
 }
@@ -196,14 +210,14 @@ fn chunk_past_the_received_bytes_is_a_mismatch() {
 #[test]
 fn final_chunk_ending_before_the_received_bytes_is_a_mismatch() {
     TestConfig::run(async {
-        let mut streaming = Streaming::<TestConfig, _>::new(TRANSFER.to_string(), Cursor::new(Vec::new()));
+        let mut streaming = Streaming::<TestConfig, _>::new(transfer_meta(), Cursor::new(Vec::new()));
         streaming.receive_chunk(&chunk(0, "first ", false)).await.unwrap();
         streaming.receive_chunk(&chunk(6, "second ", false)).await.unwrap();
 
         let last = chunk(6, "end", true);
         let done = streaming.receive_chunk(&last).await.unwrap();
         assert!(done);
-        let res = streaming.finish(&last).await.map(|installed| installed.into_inner());
+        let res = streaming.finish(&last).await.map(|installed| installed.snapshot.into_inner());
         assert_eq!(Err(mismatch(0, 6)), res);
     });
 }
