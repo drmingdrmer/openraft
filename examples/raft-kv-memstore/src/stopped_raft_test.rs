@@ -22,7 +22,7 @@ fn raft_routes_answer_a_server_error_after_raft_stopped() {
             enable_elect: false,
             ..example_config()
         };
-        let (raft, data) = new_raft_node(1, config).await;
+        let (raft, data) = new_raft_node(1, config).await.unwrap();
         let app = Arc::new(App::new(1, api_addr.clone(), "127.0.0.1:41101".to_string(), raft, data));
         let http = tokio::spawn(new_http_server(app.clone()).run(api_addr.clone()));
         let ready = async {
