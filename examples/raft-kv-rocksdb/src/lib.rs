@@ -122,7 +122,7 @@ impl RaftNode {
         let app_server = app_http::Server::new(self.app)
             .add_openraft_routes()
             .post("/read", http_api::read)
-            .post("/linearizable_read", http_api::linearizable_read)
+            .post_raft("/linearizable_read", http_api::linearizable_read)
             .run(api_addr);
 
         tokio::try_join!(raft_server, app_server)?;
