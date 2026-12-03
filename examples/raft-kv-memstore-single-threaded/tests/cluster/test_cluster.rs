@@ -241,6 +241,35 @@ fn test_dropped_reply_receiver() {
     });
 }
 
+/// Dropping the last sender of a node's inbox is the node's normal shutdown: `start_raft`
+/// returns `Ok`.
+#[test]
+fn test_inbox_closed() {
+    TypeConfig::run(async {
+        let router = Router::default();
+        let node = TypeConfig::spawn(start_raft(NodeId::new(1), router.clone()));
+
+        tracing::info!("--- wait for node 1 to register its inbox in the router");
+        {
+            let registered = async {
+                while !router.targets.borrow().contains_key(&NodeId::new(1)) {
+                    TypeConfig::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            TypeConfig::timeout(Duration::from_secs(10), registered).await.unwrap();
+        }
+
+        tracing::info!("--- drop node 1's last inbox sender, so start_raft returns Ok");
+        {
+            let tx = router.targets.borrow_mut().remove(&NodeId::new(1));
+            drop(tx);
+
+            let res = TypeConfig::timeout(Duration::from_secs(10), node).await.unwrap().unwrap();
+            res.unwrap();
+        }
+    });
+}
+
 /// A snapshot transfer returns the target's reply once the target answers, and returns `Closed`
 /// when replication closes while the reply is still pending.
 #[test]
