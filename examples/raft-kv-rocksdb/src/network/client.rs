@@ -117,8 +117,14 @@ impl RaftNetworkV2<TypeConfig> for Network {
 
         let (read_failure_tx, mut read_failure_rx) = oneshot::channel();
         let start = (vote, snapshot.meta);
-        let body =
-            snapshot_stream::request_body(&start, producer, read_failure_tx).map_err(|e| NetworkError::new(&e))?;
+        let body = snapshot_stream::request_body(&start, producer, read_failure_tx).await;
+        // Apart from a failed read, the body fails to build only when the snapshot does not encode,
+        // such as a manifest too large for the receiver. Sending the same snapshot again fails the
+        // same way, so the replication backs off instead of retrying at once.
+        let body = body.map_err(|e| match read_failure_rx.try_recv() {
+            Ok(error) => read_error(&error),
+            Err(_) => StreamingError::Unreachable(Unreachable::new(&e)),
+        })?;
         let request = self.client.post(&self.snapshot_url).body(body).timeout(option.soft_ttl()).send();
 
         let response = tokio::select! {
