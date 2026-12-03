@@ -17,7 +17,7 @@ use crate::encode;
 use crate::typ::*;
 
 /// Write a key-value pair to the group's state machine
-pub async fn write(app: &mut GroupApp, req: String) -> String {
+pub async fn write(app: &GroupApp, req: String) -> String {
     let res = app.raft.client_write(decode(&req)).await;
     encode(res)
 }
@@ -26,7 +26,7 @@ pub async fn write(app: &mut GroupApp, req: String) -> String {
 ///
 /// When Raft stops before this node applies the read log ID, the reply is the [`Fatal`] error
 /// that stopped it, and the state machine is not read.
-pub async fn read(app: &mut GroupApp, req: String) -> String {
+pub async fn read(app: &GroupApp, req: String) -> String {
     let key: String = decode(&req);
 
     let ret = app.raft.get_read_linearizer(ReadPolicy::ReadIndex).await;
@@ -49,19 +49,19 @@ pub async fn read(app: &mut GroupApp, req: String) -> String {
 // ============================================================================
 
 /// Handle vote request
-pub async fn vote(app: &mut GroupApp, req: String) -> String {
+pub async fn vote(app: &GroupApp, req: String) -> String {
     let res = app.raft.vote(decode(&req)).await;
     encode(res)
 }
 
 /// Handle pre-vote request
-pub async fn pre_vote(app: &mut GroupApp, req: String) -> String {
+pub async fn pre_vote(app: &GroupApp, req: String) -> String {
     let res = app.raft.pre_vote(decode(&req)).await;
     encode(res)
 }
 
 /// Handle append entries request
-pub async fn append(app: &mut GroupApp, req: String) -> String {
+pub async fn append(app: &GroupApp, req: String) -> String {
     let res = app.raft.append_entries(decode(&req)).await;
     encode(res.map(AppendReply::from))
 }
@@ -88,7 +88,7 @@ pub async fn append_batch(groups: &BTreeMap<GroupId, GroupApp>, req: String) -> 
 }
 
 /// Receive a snapshot and install it
-pub async fn snapshot(app: &mut GroupApp, req: String) -> String {
+pub async fn snapshot(app: &GroupApp, req: String) -> String {
     // Receive Vec<u8> and wrap with Cursor for SnapshotData
     let (vote, snapshot_meta, snapshot_data): (Vote, SnapshotMeta, Vec<u8>) = decode(&req);
     let snapshot = Snapshot {
@@ -115,7 +115,7 @@ pub async fn transfer_leader(raft: &crate::Raft, req: String) -> String {
 ///
 /// This should be done before adding a node as a member into the cluster
 /// (by calling `change-membership`)
-pub async fn add_learner(app: &mut GroupApp, req: String) -> String {
+pub async fn add_learner(app: &GroupApp, req: String) -> String {
     let node_id: NodeId = decode(&req);
     let node = BasicNode { addr: "".to_string() };
     let res = app.raft.add_learner(node_id, node, true).await;
@@ -123,14 +123,14 @@ pub async fn add_learner(app: &mut GroupApp, req: String) -> String {
 }
 
 /// Changes specified learners to members, or remove members from this group.
-pub async fn change_membership(app: &mut GroupApp, req: String) -> String {
+pub async fn change_membership(app: &GroupApp, req: String) -> String {
     let node_ids: BTreeSet<NodeId> = decode(&req);
     let res = app.raft.change_membership(node_ids, false).await;
     encode(res)
 }
 
 /// Initialize a single-node cluster for this group.
-pub async fn init(app: &mut GroupApp) -> String {
+pub async fn init(app: &GroupApp) -> String {
     let mut nodes = BTreeMap::new();
     nodes.insert(app.node_id, BasicNode { addr: "".to_string() });
     let res = app.raft.initialize(nodes).await;
@@ -138,7 +138,7 @@ pub async fn init(app: &mut GroupApp) -> String {
 }
 
 /// Get the latest metrics of this Raft group
-pub async fn metrics(app: &mut GroupApp) -> String {
+pub async fn metrics(app: &GroupApp) -> String {
     let metrics = app.raft.metrics().borrow_watched().clone();
 
     let res: Result<RaftMetrics, Infallible> = Ok(metrics);
