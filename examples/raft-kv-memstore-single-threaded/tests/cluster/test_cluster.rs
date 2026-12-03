@@ -14,7 +14,9 @@ use maplit::btreeset;
 use openraft::BasicNode;
 use openraft::RaftNetworkFactory;
 use openraft::error::Infallible;
+use openraft::errors::RemoteError;
 use openraft::errors::ReplicationClosed;
+use openraft::errors::Unreachable;
 use openraft::network::RPCOption;
 use openraft::network::v2::RaftNetworkV2;
 use openraft::type_config::TypeConfigExt;
@@ -27,8 +29,11 @@ use raft_kv_memstore_single_threaded::start_raft;
 use raft_kv_memstore_single_threaded::store::Request;
 use raft_kv_memstore_single_threaded::typ::ClientWriteError;
 use raft_kv_memstore_single_threaded::typ::ClientWriteResponse;
+use raft_kv_memstore_single_threaded::typ::Fatal;
+use raft_kv_memstore_single_threaded::typ::ForwardToLeader;
 use raft_kv_memstore_single_threaded::typ::InitializeError;
 use raft_kv_memstore_single_threaded::typ::LinearizableReadError;
+use raft_kv_memstore_single_threaded::typ::RPCError;
 use raft_kv_memstore_single_threaded::typ::RaftError;
 use raft_kv_memstore_single_threaded::typ::RaftMetrics;
 use raft_kv_memstore_single_threaded::typ::Snapshot;
@@ -323,6 +328,115 @@ fn test_full_snapshot_cancel() {
 
             let expected = StreamingError::Closed(ReplicationClosed::new("closed by the test"));
             assert_eq!(expected, result.unwrap().unwrap_err());
+        }
+    });
+}
+
+/// A request that cannot reach its node returns `Unreachable` instead of panicking: the node is not
+/// registered, its inbox is closed, or it drops the request without a reply.
+#[test]
+fn test_send_to_unreachable_node() {
+    TypeConfig::run(async {
+        let router = Router::default();
+
+        tracing::info!("--- send to node 2, which never registered an inbox");
+        {
+            let res = router.send::<(), RaftMetrics, Infallible>(NodeId::new(2), "/mng/metrics", ()).await;
+
+            assert_eq!(
+                "Unreachable node: cannot send /mng/metrics to node 2: the node is not registered",
+                res.unwrap_err().to_string()
+            );
+        }
+
+        tracing::info!("--- send to node 2 after its inbox closed");
+        {
+            let (tx, rx) = mpsc::channel(1);
+            router.targets.borrow_mut().insert(NodeId::new(2), tx);
+            drop(rx);
+
+            let res = router.send::<(), RaftMetrics, Infallible>(NodeId::new(2), "/mng/metrics", ()).await;
+
+            assert_eq!(
+                "Unreachable node: cannot send /mng/metrics to node 2: send failed because receiver is gone",
+                res.unwrap_err().to_string()
+            );
+        }
+
+        tracing::info!("--- node 2 takes the request and drops it without a reply");
+        {
+            let (tx, mut rx) = mpsc::channel(1);
+            router.targets.borrow_mut().insert(NodeId::new(2), tx);
+            let target = async move {
+                let (_path, _payload, resp_tx) = rx.next().await.unwrap();
+                drop(resp_tx);
+            };
+
+            let request = router.send::<(), RaftMetrics, Infallible>(NodeId::new(2), "/mng/metrics", ());
+            let (res, ()) = futures::join!(request, target);
+
+            assert_eq!(
+                "Unreachable node: node 2 dropped the /mng/metrics request without a reply",
+                res.unwrap_err().to_string()
+            );
+        }
+    });
+}
+
+/// A registered node's reply keeps its mapping: a value returns `Ok`, an API error returns
+/// `RemoteError`, and a fatal error returns `Unreachable`.
+#[test]
+fn test_send_returns_reply() {
+    TypeConfig::run(async {
+        let router = Router::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        router.targets.borrow_mut().insert(NodeId::new(2), tx);
+
+        let read =
+            || router.send::<String, String, LinearizableReadError>(NodeId::new(2), "/app/read", "foo".to_string());
+
+        tracing::info!("--- node 2 replies with a value, so the router returns it");
+        {
+            let target = async {
+                let (path, _payload, resp_tx) = rx.next().await.unwrap();
+                assert_eq!("/app/read", path);
+                let resp: Result<String, RaftError<LinearizableReadError>> = Ok("bar".to_string());
+                resp_tx.send(encode(resp)).unwrap();
+            };
+
+            let (res, ()) = futures::join!(read(), target);
+
+            assert_eq!("bar", res.unwrap());
+        }
+
+        tracing::info!("--- node 2 replies with an API error, so the router returns RemoteError");
+        {
+            let api_err = LinearizableReadError::ForwardToLeader(ForwardToLeader::empty());
+            let target = async {
+                let (_path, _payload, resp_tx) = rx.next().await.unwrap();
+                let resp: Result<String, RaftError<LinearizableReadError>> = Err(RaftError::APIError(api_err.clone()));
+                resp_tx.send(encode(resp)).unwrap();
+            };
+
+            let (res, ()) = futures::join!(read(), target);
+
+            let expected: RPCError<LinearizableReadError> =
+                RPCError::RemoteError(RemoteError::new(NodeId::new(2), api_err));
+            assert_eq!(expected.to_string(), res.unwrap_err().to_string());
+        }
+
+        tracing::info!("--- node 2 replies with a fatal error, so the router returns Unreachable");
+        {
+            let target = async {
+                let (_path, _payload, resp_tx) = rx.next().await.unwrap();
+                let resp: Result<String, RaftError<LinearizableReadError>> = Err(RaftError::Fatal(Fatal::Stopped));
+                resp_tx.send(encode(resp)).unwrap();
+            };
+
+            let (res, ()) = futures::join!(read(), target);
+
+            let expected: RPCError<LinearizableReadError> = RPCError::Unreachable(Unreachable::new(&Fatal::Stopped));
+            assert_eq!(expected.to_string(), res.unwrap_err().to_string());
         }
     });
 }
