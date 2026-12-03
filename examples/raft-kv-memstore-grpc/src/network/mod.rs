@@ -240,7 +240,7 @@ impl NetVote<TypeConfig> for NetworkConnection {
                 .map_err(|e| RPCError::Network(NetworkError::<TypeConfig>::new(&e)))?;
 
             let proto_vote_resp: PbVoteResponse = response.into_inner();
-            Ok(proto_vote_resp.into())
+            VoteResponse::try_from(proto_vote_resp).map_err(|e| RPCError::Network(NetworkError::<TypeConfig>::new(&e)))
         };
 
         TypeConfig::timeout(timeout, call).await.map_err(|_elapsed| {
@@ -266,7 +266,7 @@ impl NetVote<TypeConfig> for NetworkConnection {
                 .map_err(|e| RPCError::Network(NetworkError::<TypeConfig>::new(&e)))?;
 
             let proto_vote_resp: PbVoteResponse = response.into_inner();
-            Ok(proto_vote_resp.into())
+            VoteResponse::try_from(proto_vote_resp).map_err(|e| RPCError::Network(NetworkError::<TypeConfig>::new(&e)))
         };
 
         TypeConfig::timeout(timeout, call).await.map_err(|_elapsed| {
