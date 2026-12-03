@@ -1,6 +1,24 @@
 //! Count allocation events and requested bytes across all runtime threads.
 //! These counts include the benchmark driver and exclude allocator bookkeeping.
 //! Updating the counters adds overhead to latency and throughput measurements.
+//!
+//! A peak phase is not synchronized with allocator events on other threads. An event updates the
+//! live total, reads the tracking flag, and publishes its new total to the peak as separate atomic
+//! operations. A phase samples its starting live total, resets the peak, and turns tracking on,
+//! also separately, and at its finish samples the live total, turns tracking off, and reads the
+//! peak. An event that overlaps the start or finish of a phase can therefore affect an adjacent
+//! phase's peak, or no peak:
+//!
+//! - An event that updates the total before the starting sample, but reads the flag after tracking
+//!   turns on, can raise that phase's peak with a total from before the phase.
+//! - An event that reads the flag before a phase finishes, but publishes after the next phase
+//!   resets the peak, can raise the next phase's peak.
+//! - A short-lived allocation is missed when it happens after the starting sample but reads the
+//!   flag before tracking turns on, or when it is freed before the final sample but publishes after
+//!   the phase has read its peak.
+//!
+//! Synchronizing each event with the phase boundaries would slow every allocation that the phases
+//! measure. The overlap it would remove needs another thread to allocate at a phase boundary.
 
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
