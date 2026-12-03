@@ -139,13 +139,7 @@ pub async fn start_raft_node(options: Opt) -> std::io::Result<()> {
         .await
         .unwrap();
 
-    let app = Arc::new(App {
-        id: node_id,
-        api_addr: api_addr.clone(),
-        raft_addr: raft_addr.clone(),
-        raft,
-        data: (),
-    });
+    let app = Arc::new(App::new(node_id, api_addr.clone(), raft_addr.clone(), raft, ()));
 
     let raft_server = network::Server::new(app.raft.clone(), state_machine_dir).run(raft_addr);
     let app_server = async move {
