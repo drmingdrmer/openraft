@@ -152,6 +152,7 @@ mod tests {
     use openraft::storage::RaftStateMachine;
     use openraft::type_config::TypeConfigExt;
     use openraft::type_config::alias::EntryOf;
+    use openraft::type_config::alias::VoteOf;
     use tempfile::TempDir;
 
     use super::*;
@@ -162,6 +163,10 @@ mod tests {
             let data_dir_path = TempDir::new().unwrap().keep();
             let data_dir = data_dir_path.display().to_string();
             let mut log_store = LogStore::open(data_dir.clone()).unwrap();
+
+            // Node 1 saves its vote as the leader of term 1 before it appends
+            // the entries of that term.
+            log_store.save_vote(&VoteOf::<TypeConfig>::new_committed(1, 1)).await.unwrap();
 
             let first_log_id = openraft::testing::log_id::<TypeConfig>(1, 1, 0);
             let committed_log_id = openraft::testing::log_id::<TypeConfig>(1, 1, 1);

@@ -11,6 +11,7 @@ use openraft::RaftSnapshotBuilder;
 use openraft::StorageHelper;
 use openraft::alias::EntryOf;
 use openraft::alias::MembershipOf;
+use openraft::alias::VoteOf;
 use openraft::entry::RaftEntry;
 use openraft::impls::Membership;
 use openraft::storage::RaftLogStorage;
@@ -133,6 +134,7 @@ async fn recover(root: &Path, installed: bool) {
     assert!(current.is_none());
     let mut logs = RocksLogStore::<TypeConfig>::open(root.join("log")).unwrap();
     let meta = expected_meta(installed);
+    logs.save_vote(&VoteOf::<TypeConfig>::new_committed(1, 1)).await.unwrap();
     logs.purge(meta.last_log_id.unwrap()).await.unwrap();
     let _initial = StorageHelper::new(&mut logs, &mut state).with_id(1).get_initial_state().await.unwrap();
     let snapshot = state.get_current_snapshot().await.unwrap().unwrap();
@@ -299,6 +301,7 @@ fn startup_replays_retained_committed_tail_after_state_machine_reopen() {
         drop(target);
         tracing::info!("Keep the log fixture alive to test committed-tail replay across state-machine reopen");
         let mut logs = log_mem::LogStore::<TypeConfig>::default();
+        logs.save_vote(&VoteOf::<TypeConfig>::new_committed(1, 1)).await.unwrap();
         logs.blocking_append(entries(true)).await.unwrap();
         logs.purge(log_id::<TypeConfig>(1, 1, 2)).await.unwrap();
         logs.save_committed(Some(log_id::<TypeConfig>(1, 1, 5))).await.unwrap();
