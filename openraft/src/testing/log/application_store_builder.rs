@@ -15,7 +15,10 @@ use crate::testing::log::StoreBuilder;
 /// Supply a nonempty workload with fixed log IDs and independently defined responses and state.
 /// The suite applies the same ordered entries in one `apply()` call, one entry per call, and in
 /// uneven groups, and compares every grouping with the same expected responses and final state.
-/// Regrouping entries must not change what a correct state machine returns or stores.
+/// Regrouping entries must not change what a correct state machine returns or stores. The suite
+/// then applies the entries once more with no responder, as a follower does, and compares the
+/// final state with the same expected state: what is stored must not depend on whether a client
+/// waits for the entry.
 ///
 /// Include commands that depend on earlier ones, such as a compare-and-set of a key that an earlier
 /// entry wrote. A later command must observe the effects of every earlier entry, including those
