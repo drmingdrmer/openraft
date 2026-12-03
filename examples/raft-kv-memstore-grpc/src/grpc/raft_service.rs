@@ -130,6 +130,9 @@ impl RaftService for RaftServiceImpl {
     /// # Returns
     /// * `Ok(Response)` - Response indicating success/failure of snapshot installation
     /// * `Err(Status)` - Error status if the snapshot operation fails
+    ///
+    /// A stream whose first message is not a meta, or whose meta lacks the vote, the vote's leader
+    /// ID, or the membership, fails with `InvalidArgument` before the service reads the data.
     async fn snapshot(
         &self,
         request: Request<Streaming<pb::SnapshotRequest>>,
@@ -149,13 +152,20 @@ impl RaftService for RaftServiceImpl {
 
             debug!("Received snapshot metadata chunk: {:?}", meta);
 
-            vote = meta.vote.unwrap();
+            // Protobuf lets a message omit any field, but Raft needs these.
+            vote = meta.vote.ok_or_else(|| Status::invalid_argument("Missing `vote` in snapshot meta"))?;
+            if vote.leader_id.is_none() {
+                return Err(Status::invalid_argument("Missing `vote.leader_id` in snapshot meta"));
+            }
+            let last_membership = meta
+                .last_membership
+                .ok_or_else(|| Status::invalid_argument("Missing `last_membership` in snapshot meta"))?;
 
             snapshot_meta = SnapshotMeta {
                 last_log_id: meta.last_log_id.map(|log_id| log_id.into()),
                 last_membership: StoredMembership::new(
                     meta.last_membership_log_id.map(|x| x.into()),
-                    meta.last_membership.unwrap().into(),
+                    last_membership.into(),
                 ),
             };
         }
@@ -242,7 +252,9 @@ mod tests {
     use std::sync::Arc;
 
     use futures::StreamExt;
+    use maplit::btreemap;
     use openraft::Config;
+    use openraft::async_runtime::WatchReceiver;
     use openraft::type_config::TypeConfigExt;
     use openraft::vote::RaftLeaderId;
     use openraft::vote::RaftVote;
@@ -260,6 +272,7 @@ mod tests {
     use crate::protobuf::raft_service_client::RaftServiceClient;
     use crate::protobuf::raft_service_server::RaftService;
     use crate::protobuf::raft_service_server::RaftServiceServer;
+    use crate::protobuf::snapshot_request::Payload;
     use crate::store::LogStore;
     use crate::store::StateMachineStore;
     use crate::typ::LogId;
@@ -355,6 +368,73 @@ mod tests {
                 assert_eq!(Code::OutOfRange, status.code(), "{}", status);
                 assert!(output.next().await.is_none());
             }
+        });
+    }
+
+    /// A snapshot meta that lacks a field Raft needs fails with `InvalidArgument`, and node 1
+    /// installs nothing.
+    #[test]
+    fn snapshot_rejects_an_incomplete_meta() {
+        TypeConfig::run(async {
+            let (raft, mut client) = {
+                tracing::info!("--- serve node 1");
+
+                let config = Arc::new(Config::default().validate().unwrap());
+                let state_machine = Arc::new(StateMachineStore::default());
+                let raft = Raft::new(1, config, Network { id: 1 }, LogStore::default(), state_machine).await.unwrap();
+
+                let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let addr = incoming.local_addr().unwrap();
+                let service = RaftServiceServer::new(RaftServiceImpl::new(raft.clone()));
+                TypeConfig::spawn(Server::builder().add_service(service).serve_with_incoming(incoming));
+
+                let client = RaftServiceClient::connect(format!("http://{}", addr)).await.unwrap();
+                (raft, client)
+            };
+
+            let complete = pb::SnapshotRequestMeta {
+                vote: Some(pb::Vote::from_leader_id(pb::LeaderId::new(1, 2), true)),
+                last_log_id: Some(LogId::new(1, 5).into()),
+                last_membership_log_id: Some(LogId::new(1, 1).into()),
+                last_membership: Some(pb::Membership {
+                    configs: vec![pb::NodeIdSet {
+                        node_ids: btreemap! {2 => ()},
+                    }],
+                    nodes: btreemap! {2 => pb::Node { node_id: 2, rpc_addr: "127.0.0.1:5052".to_string() }},
+                }),
+            };
+            let no_leader_id = pb::Vote {
+                leader_id: None,
+                committed: true,
+            };
+            let incomplete = [
+                ("vote", pb::SnapshotRequestMeta {
+                    vote: None,
+                    ..complete.clone()
+                }),
+                ("vote.leader_id", pb::SnapshotRequestMeta {
+                    vote: Some(no_leader_id),
+                    ..complete.clone()
+                }),
+                ("last_membership", pb::SnapshotRequestMeta {
+                    last_membership: None,
+                    ..complete.clone()
+                }),
+            ];
+
+            for (field, meta) in incomplete {
+                tracing::info!(field, "--- send a snapshot whose meta lacks the field");
+
+                let requests = [Payload::Meta(meta), Payload::Chunk(b"data".to_vec())]
+                    .map(|payload| pb::SnapshotRequest { payload: Some(payload) });
+                let status = client.snapshot(futures::stream::iter(requests)).await.unwrap_err();
+
+                assert_eq!(Code::InvalidArgument, status.code(), "{}", status);
+                assert_eq!(format!("Missing `{}` in snapshot meta", field), status.message());
+            }
+
+            tracing::info!("--- node 1 installed no snapshot");
+            assert_eq!(None, raft.metrics().borrow_watched().snapshot);
         });
     }
 }
