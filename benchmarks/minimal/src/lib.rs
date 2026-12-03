@@ -7,7 +7,6 @@ use clap as _;
 #[cfg(feature = "console-subscriber")]
 use console_subscriber as _;
 use libc as _;
-use maplit as _;
 #[cfg(feature = "tracing-flame")]
 use tracing_flame as _;
 #[cfg(feature = "tracing-subscriber")]
