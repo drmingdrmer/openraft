@@ -21,7 +21,9 @@ Application HTTP components:
 - `app_http::Server<D>` is a small JSON-over-HTTP server. `Server::new(app)`
   starts with no routes. Examples call `add_openraft_routes()` for the common
   endpoints from `app_http::App`, then add their own read endpoints because
-  reading depends on the state machine.
+  reading depends on the state machine. It answers `413 Payload Too Large` to a
+  request body over 2 MiB without calling the handler; `max_body_size()` sets
+  another limit.
 - `app_http::Client<C>` is a test/demo client for the application API. It sends
   requests to the application server and updates its target when OpenRaft
   returns `ForwardToLeader` with a known leader.
