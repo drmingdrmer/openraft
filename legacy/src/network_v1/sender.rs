@@ -2,12 +2,16 @@
 
 use std::cmp::Ordering;
 use std::future::Future;
+use std::io;
 use std::io::SeekFrom;
+use std::pin::Pin;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use futures::FutureExt;
+use futures::future;
+use futures::future::Either;
 use openraft::ErrorSubject;
 use openraft::ErrorVerb;
 use openraft::OptionalSend;
@@ -60,7 +64,14 @@ where
     /// which is used to check if the leader is still valid by a follower.
     ///
     /// `cancel` is a future that is polled by this function to check if the caller decides to
-    /// cancel. It returns `Ready` if the caller decides to cancel this snapshot transmission.
+    /// cancel. It returns `Ready` if the caller decides to cancel this snapshot transmission. It is
+    /// polled before each chunk, and also while a read or seek of the snapshot data waits, so that
+    /// a stalled snapshot source does not hold off the cancellation.
+    ///
+    /// The snapshot data is the bytes before the end position that a seek to `SeekFrom::End(0)`
+    /// returns; an empty snapshot is sent as one empty final chunk. A source that ends before that
+    /// position fails the transfer with [`StreamingError::StorageError`], as does a failed read or
+    /// seek.
     ///
     /// Each chunk holds at most `option.snapshot_chunk_size()` bytes. An option without this hint,
     /// such as one built by [`RPCOption::new()`], sends chunks of 3 MiB, the default of
@@ -98,14 +109,15 @@ where
 
         let subject_verb = || (ErrorSubject::Snapshot(Some(meta.signature())), ErrorVerb::Read);
 
+        let mut c = std::pin::pin!(cancel);
+
         let mut offset = 0;
-        let end = snapshot.snapshot.seek(SeekFrom::End(0)).await.sto_res(subject_verb)?;
+        let end = or_cancel(c.as_mut(), snapshot.snapshot.seek(SeekFrom::End(0))).await?.sto_res(subject_verb)?;
 
         // Openraft's replication sets the hint from its `Config`; an option that an application
         // builds with `RPCOption::new()` has none.
         let chunk_size = option.snapshot_chunk_size().unwrap_or(DEFAULT_SNAPSHOT_CHUNK_SIZE);
 
-        let mut c = std::pin::pin!(cancel);
         loop {
             // If canceled, return at once
             if let Some(err) = c.as_mut().now_or_never() {
@@ -116,19 +128,15 @@ where
             // yields. Because network implementation does not yield.
             C::sleep(Duration::from_millis(1)).await;
 
-            snapshot.snapshot.seek(SeekFrom::Start(offset)).await.sto_res(subject_verb)?;
+            // `offset` never passes `end`: a chunk advances it by at most the bytes that remain.
+            // These may not fit in `usize` on a 32-bit target, and then a full chunk is read.
+            let remaining = end - offset;
+            let chunk_len = usize::try_from(remaining).map_or(chunk_size, |remaining| remaining.min(chunk_size));
+            let done = chunk_len as u64 == remaining;
 
-            let mut buf = Vec::with_capacity(chunk_size);
-            while buf.capacity() > buf.len() {
-                let n = snapshot.snapshot.read_buf(&mut buf).await.sto_res(subject_verb)?;
-                if n == 0 {
-                    break;
-                }
-            }
+            let read = Self::read_chunk(&mut snapshot.snapshot, offset, chunk_len, end);
+            let buf = or_cancel(c.as_mut(), read).await?.sto_res(subject_verb)?;
 
-            let n_read = buf.len();
-
-            let done = (offset + n_read as u64) == end;
             let req = InstallSnapshotRequest {
                 vote: vote.clone(),
                 meta: meta.clone(),
@@ -200,8 +208,41 @@ where
                 return Ok(SnapshotResponse::new(resp.vote));
             }
 
-            offset += n_read as u64;
+            offset += chunk_len as u64;
         }
+    }
+
+    /// Reads the `len` bytes of `source` that start at `offset`.
+    ///
+    /// A source that ends before them returns an [`io::ErrorKind::UnexpectedEof`] error, because
+    /// it holds less than its end position `end` declares.
+    async fn read_chunk(source: &mut SD, offset: u64, len: usize, end: u64) -> io::Result<Vec<u8>> {
+        source.seek(SeekFrom::Start(offset)).await?;
+
+        let mut buf = Vec::with_capacity(len);
+        let mut source = source.take(len as u64);
+        while buf.len() < len {
+            if source.read_buf(&mut buf).await? == 0 {
+                let at = offset + buf.len() as u64;
+                let msg = format!("snapshot data ends at byte {at}, before its end position {end}");
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
+            }
+        }
+        Ok(buf)
+    }
+}
+
+/// Runs `io`, a local read or seek of the snapshot data, unless `cancel` becomes ready first.
+///
+/// Local I/O can wait indefinitely, so it must not delay a cancellation until it completes.
+async fn or_cancel<T, Cancel, Io>(cancel: Pin<&mut Cancel>, io: Io) -> Result<T, ReplicationClosed>
+where
+    Cancel: Future<Output = ReplicationClosed>,
+    Io: Future<Output = T>,
+{
+    match future::select(cancel, std::pin::pin!(io)).await {
+        Either::Left((closed, _io)) => Err(closed),
+        Either::Right((output, _cancel)) => Ok(output),
     }
 }
 
