@@ -21,6 +21,7 @@ use openraft::errors::RPCError;
 use openraft::errors::RaftError;
 use openraft::errors::ReplicationClosed;
 use openraft::errors::StreamingError;
+use openraft::errors::Unreachable;
 use openraft::network::RPCOption;
 use openraft::raft::SnapshotResponse;
 use openraft::type_config::TypeConfigExt;
@@ -82,9 +83,11 @@ where
     /// even with the lower vote of a receiver that has not yet seen this leader: only the response
     /// to the final chunk completes the transfer.
     ///
-    /// An [`Unreachable`](openraft::errors::Unreachable) error from `install_snapshot()` ends the
-    /// transfer and is returned as [`StreamingError::Unreachable`], so that the caller waits for
-    /// the delay of [`RaftNetwork::backoff()`] before it sends the snapshot again. Other errors are
+    /// An [`Unreachable`] error from `install_snapshot()` ends the transfer and is returned as
+    /// [`StreamingError::Unreachable`], so that the caller waits for the delay of
+    /// [`RaftNetwork::backoff()`] before it sends the snapshot again. So does a
+    /// [`RaftError::Fatal`] error of the target, which has stopped and installs nothing until it
+    /// restarts: the returned `Unreachable` keeps the target's error as its cause. Other errors are
     /// retried within this call: a snapshot mismatch restarts from the first chunk, and any other
     /// error resends the same chunk.
     pub async fn send_snapshot<Net>(
@@ -172,8 +175,11 @@ where
                             // snapshot id.
                             RPCError::Unreachable(unreachable) => return Err(unreachable.into()),
                             RPCError::Network(_) => {}
-                            RPCError::RemoteError(remote_err) => match remote_err.source {
-                                RaftError::Fatal(_) => {}
+                            RPCError::RemoteError(remote_err) => match &remote_err.source {
+                                // The target has stopped, so resending the chunk cannot finish
+                                // this transfer: return it as `Unreachable`, as
+                                // `DecomposeResult` does, so that the caller backs off.
+                                RaftError::Fatal(_) => return Err(Unreachable::new(&remote_err).into()),
                                 RaftError::APIError(snapshot_err) => match snapshot_err {
                                     InstallSnapshotError::SnapshotMismatch(mismatch) => {
                                         tracing::warn!(
