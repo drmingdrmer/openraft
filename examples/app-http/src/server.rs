@@ -26,6 +26,8 @@ use hyper_util::rt::TokioIo;
 use openraft::NodeInfo;
 use openraft::RaftTypeConfig;
 use openraft::alias::MembershipEditOf;
+use openraft::errors::RaftError;
+use openraft::errors::decompose::DecomposeResult;
 use openraft::impls::ChangeMembers;
 use openraft::macros::since;
 use openraft::membership::RaftMembershipEditOps;
@@ -79,7 +81,7 @@ where D: Send + Sync + 'static
         Fut: Future<Output = Resp> + Send + 'static,
         F: Fn(Arc<D>, Req) -> Fut + Send + Sync + 'static,
     {
-        let route = wrap(self.app.clone(), handler);
+        let route = wrap(self.app.clone(), handler, |resp: Resp| json_response(&resp));
         Arc::make_mut(&mut self.routes).insert((Method::POST, normalize_path(path)), route);
         self
     }
@@ -90,7 +92,48 @@ where D: Send + Sync + 'static
         Fut: Future<Output = Resp> + Send + 'static,
         F: Fn(Arc<D>) -> Fut + Send + Sync + 'static,
     {
-        let route = wrap(self.app.clone(), move |app, ()| handler(app));
+        let route = wrap(
+            self.app.clone(),
+            move |app, ()| handler(app),
+            |resp: Resp| json_response(&resp),
+        );
+        Arc::make_mut(&mut self.routes).insert((Method::GET, normalize_path(path)), route);
+        self
+    }
+
+    /// Add a POST route whose handler calls Raft and may get a fatal error.
+    ///
+    /// The body of a reply is the JSON of `Result<Resp, E>`, the same as a [`Self::post`] route
+    /// sends, with the API error of a [`RaftError`] as `E`. A [`RaftError::Fatal`] means that Raft
+    /// stopped on this node, so no such reply exists: the route answers it with
+    /// `500 Internal Server Error` and the error's message.
+    #[since(version = "0.10.3")]
+    pub fn post_raft<C, Req, Resp, E, Fut, F>(mut self, path: impl Into<String>, handler: F) -> Self
+    where
+        C: RaftTypeConfig,
+        Req: DeserializeOwned + Send + 'static,
+        Resp: Serialize + Send + 'static,
+        E: Serialize + Send + 'static,
+        Fut: Future<Output = Result<Resp, RaftError<C, E>>> + Send + 'static,
+        F: Fn(Arc<D>, Req) -> Fut + Send + Sync + 'static,
+    {
+        let route = wrap(self.app.clone(), handler, raft_response);
+        Arc::make_mut(&mut self.routes).insert((Method::POST, normalize_path(path)), route);
+        self
+    }
+
+    /// Add a GET route whose handler calls Raft and may get a fatal error; see
+    /// [`Self::post_raft`].
+    #[since(version = "0.10.3")]
+    pub fn get_raft<C, Resp, E, Fut, F>(mut self, path: impl Into<String>, handler: F) -> Self
+    where
+        C: RaftTypeConfig,
+        Resp: Serialize + Send + 'static,
+        E: Serialize + Send + 'static,
+        Fut: Future<Output = Result<Resp, RaftError<C, E>>> + Send + 'static,
+        F: Fn(Arc<D>) -> Fut + Send + Sync + 'static,
+    {
+        let route = wrap(self.app.clone(), move |app, ()| handler(app), raft_response);
         Arc::make_mut(&mut self.routes).insert((Method::GET, normalize_path(path)), route);
         self
     }
@@ -128,23 +171,30 @@ where
     SM: RaftStateMachine<C>,
     App<C, SM, Data>: Send + Sync + 'static,
 {
+    /// Add the routes of the handlers of [`App`].
+    ///
+    /// A route that calls Raft answers a fatal error with a server error; see
+    /// [`Self::post_raft`].
+    #[since(version = "0.10.3", change = "answer a fatal Raft error with a server error")]
     pub fn add_openraft_routes(self) -> Self {
-        self.post("/init", App::<C, SM, Data>::init)
-            .post("/add-learner", App::<C, SM, Data>::add_learner)
-            .post("/change-membership", App::<C, SM, Data>::change_membership)
+        self.post_raft("/init", App::<C, SM, Data>::init)
+            .post_raft("/add-learner", App::<C, SM, Data>::add_learner)
+            .post_raft("/change-membership", App::<C, SM, Data>::change_membership)
             .get("/metrics", App::<C, SM, Data>::metrics)
             .get("/readiness", App::<C, SM, Data>::readiness)
-            .get("/get_linearizer", App::<C, SM, Data>::get_linearizer)
-            .post("/write", App::<C, SM, Data>::write)
+            .get_raft("/get_linearizer", App::<C, SM, Data>::get_linearizer)
+            .post_raft("/write", App::<C, SM, Data>::write)
     }
 }
 
-fn wrap<D, Req, Resp, Fut, F>(app: Arc<D>, handler: F) -> Handler
+/// Build a route that decodes the request body as `Req`, calls `handler`, and turns its output
+/// into a response with `reply`.
+fn wrap<D, Req, Out, Fut, F>(app: Arc<D>, handler: F, reply: fn(Out) -> Response<Full<Bytes>>) -> Handler
 where
     D: Send + Sync + 'static,
     Req: DeserializeOwned + Send + 'static,
-    Resp: Serialize + Send + 'static,
-    Fut: Future<Output = Resp> + Send + 'static,
+    Out: Send + 'static,
+    Fut: Future<Output = Out> + Send + 'static,
     F: Fn(Arc<D>, Req) -> Fut + Send + Sync + 'static,
 {
     let handler = Arc::new(handler);
@@ -158,10 +208,24 @@ where
                 Err(e) => return bad_request(e),
             };
 
-            let resp = handler(app, req).await;
-            json_response(&resp)
+            let out = handler(app, req).await;
+            reply(out)
         })
     })
+}
+
+/// Answer a [`RaftError::Fatal`] with a server error, and any other result with the JSON of
+/// `Result<Resp, E>`.
+fn raft_response<C, Resp, E>(result: Result<Resp, RaftError<C, E>>) -> Response<Full<Bytes>>
+where
+    C: RaftTypeConfig,
+    Resp: Serialize,
+    E: Serialize,
+{
+    match result.decompose() {
+        Ok(reply) => json_response(&reply),
+        Err(fatal) => internal_server_error(format!("Raft stopped: {fatal}")),
+    }
 }
 
 /// Route `req` to its handler, reading at most `max_body_size` bytes of its body.
@@ -232,6 +296,9 @@ mod tests {
     use std::task::Poll;
 
     use hyper::body::Frame;
+    use openraft::errors::Fatal;
+    use openraft::errors::ForwardToLeader;
+    use openraft::errors::LinearizableReadError;
 
     use super::*;
 
@@ -328,6 +395,10 @@ mod tests {
         assert_eq!(0, calls);
     }
 
+    openraft::declare_raft_types!(C: Node = NodeInfo);
+
+    type ReadResult = Result<String, LinearizableReadError<C>>;
+
     struct Unserializable;
 
     impl Serialize for Unserializable {
@@ -345,5 +416,62 @@ mod tests {
         let body = response.into_body().collect().await.unwrap();
         let bytes = body.to_bytes();
         assert_eq!(b"response encoding failed".as_slice(), bytes.as_ref());
+    }
+
+    /// Answer `"stopped"` with a fatal error, `"elsewhere"` with a redirect, and any other key with
+    /// the key itself.
+    async fn read(_app: Arc<()>, key: String) -> Result<String, RaftError<C, LinearizableReadError<C>>> {
+        match key.as_str() {
+            "stopped" => Err(Fatal::Stopped.into()),
+            "elsewhere" => {
+                let redirect = LinearizableReadError::ForwardToLeader(ForwardToLeader::empty());
+                Err(RaftError::APIError(redirect))
+            }
+            _ => Ok(key),
+        }
+    }
+
+    fn raft_routes() -> Server<()> {
+        Server::new(Arc::new(()))
+            .post_raft("/read", read)
+            .get_raft("/stopped", |app| read(app, "stopped".to_string()))
+    }
+
+    /// Call the route at `method` and `path` with `body`, and return the status and body of the
+    /// reply.
+    async fn call(server: &Server<()>, method: Method, path: &str, body: &'static str) -> (StatusCode, Bytes) {
+        let route = server.routes[&(method, path.to_string())].clone();
+        let response = route(Bytes::from_static(body.as_bytes())).await;
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap();
+        (status, body.to_bytes())
+    }
+
+    #[tokio::test]
+    async fn raft_routes_answer_a_fatal_error_with_a_server_error() {
+        let server = raft_routes();
+        for (method, path, body) in [
+            (Method::POST, "/read", r#""stopped""#),
+            (Method::GET, "/stopped", "null"),
+        ] {
+            let (status, body) = call(&server, method, path, body).await;
+            assert_eq!(StatusCode::INTERNAL_SERVER_ERROR, status);
+            assert_eq!(b"Raft stopped: raft stopped".as_slice(), body.as_ref());
+        }
+    }
+
+    #[tokio::test]
+    async fn raft_routes_send_other_results_as_json_of_the_api_result() {
+        let server = raft_routes();
+
+        let (status, body) = call(&server, Method::POST, "/read", r#""value""#).await;
+        assert_eq!(StatusCode::OK, status);
+        let expected: ReadResult = Ok("value".to_string());
+        assert_eq!(serde_json::to_vec(&expected).unwrap(), body.as_ref());
+
+        let (status, body) = call(&server, Method::POST, "/read", r#""elsewhere""#).await;
+        assert_eq!(StatusCode::OK, status);
+        let expected: ReadResult = Err(LinearizableReadError::ForwardToLeader(ForwardToLeader::empty()));
+        assert_eq!(serde_json::to_vec(&expected).unwrap(), body.as_ref());
     }
 }
