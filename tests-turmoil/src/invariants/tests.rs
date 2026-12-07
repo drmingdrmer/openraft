@@ -438,6 +438,29 @@ fn leader_completeness_violation_missing_committed() {
 }
 
 #[test]
+fn leader_completeness_reports_missing_index_zero_without_purge() {
+    tracing::info!(
+        leader = 2,
+        index = 0,
+        "Check a later leader missing a committed entry without purging"
+    );
+    {
+        let entry = log_id(1, 1, 0);
+        let snaps = [
+            SnapshotBuilder::new(1).term(1).leader(1, 1, true).log_entries([entry]).committed(entry).build(),
+            SnapshotBuilder::new(2).term(2).leader(2, 2, true).state(openraft::ServerState::Leader).build(),
+        ];
+
+        let violations = check(&snaps);
+        assert_variant!(violations, InvariantViolation::LeaderMissingCommitted {
+            leader: 2,
+            missing_index: 0,
+            ..
+        });
+    }
+}
+
+#[test]
 fn leader_completeness_accepts_snapshot_covered_prefix() {
     let compacted = log_id(2, 2, 10);
     let snaps = vec![
