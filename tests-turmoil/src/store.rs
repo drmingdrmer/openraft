@@ -226,6 +226,20 @@ impl LogStore {
             for (write, _) in &unflushed {
                 inner.durable.apply(write);
             }
+        } else if !unflushed.is_empty() {
+            // Only queued appends can disappear here. Ignore entries already
+            // removed from the live log, and unflushed copies of durable entries.
+            let mut history = self.entry_history.lock().unwrap();
+            for (write, _) in &unflushed {
+                if let LogWrite::Append(entries) = write {
+                    for entry in entries {
+                        let index = entry.log_id.index;
+                        if inner.live.log.get(&index) == Some(entry) && inner.durable.log.get(&index) != Some(entry) {
+                            history.record_loss(self.node_id, entry);
+                        }
+                    }
+                }
+            }
         }
         inner.live = inner.durable.clone();
     }
