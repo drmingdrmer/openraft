@@ -284,6 +284,56 @@ fn election_safety_duplicate_leader() {
 }
 
 #[test]
+fn election_safety_duplicate_leader_across_ticks_and_restart() {
+    let mut checker = InvariantChecker::default();
+    let first_leader =
+        [SnapshotBuilder::new(1).term(5).leader(5, 1, true).state(openraft::ServerState::Leader).build()];
+
+    tracing::info!(
+        node = 1,
+        term = 5,
+        "Record the first leader and accept another sighting of it"
+    );
+    {
+        assert_no_violations!(checker.check(&first_leader).violations);
+        assert_no_violations!(checker.check(&first_leader).violations);
+    }
+
+    tracing::info!(node = 1, "Crash the first leader so it is no longer observed");
+    {
+        checker.on_node_crash(1);
+        assert_no_violations!(checker.check(&[]).violations);
+    }
+
+    tracing::info!(
+        node = 2,
+        term = 5,
+        "Reject a different node claiming the absent leader's identity"
+    );
+    {
+        let second_leader =
+            [SnapshotBuilder::new(2).term(5).leader(5, 1, true).state(openraft::ServerState::Leader).build()];
+        let result = checker.check(&second_leader);
+        match result.violations.as_slice() {
+            [InvariantViolation::DuplicateLeader { leader_id, nodes }] => {
+                assert_eq!(*leader_id, clid(5, 1));
+                assert_eq!(nodes, &[1, 2]);
+            }
+            violations => panic!("expected one duplicate leader violation: {violations:?}"),
+        }
+    }
+
+    tracing::info!(
+        node = 1,
+        term = 5,
+        "The conflicting claim did not replace the first witness"
+    );
+    {
+        assert_no_violations!(checker.check(&first_leader).violations);
+    }
+}
+
+#[test]
 fn election_safety_adv_mode_same_term_different_node_id_ok() {
     // In adv-mode, (term=5, node_id=1) and (term=5, node_id=2) are legitimate
     // — multiple leaders in the same term, distinguished by node_id.
