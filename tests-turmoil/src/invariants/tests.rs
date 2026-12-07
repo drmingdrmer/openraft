@@ -487,6 +487,46 @@ fn committed_on_quorum_exact_majority_ok() {
 }
 
 #[test]
+fn committed_on_quorum_matches_applied_id_at_commit_index() {
+    let committed = log_id(2, 1, 2);
+    let mut snaps = vec![
+        SnapshotBuilder::new(1)
+            .term(2)
+            .leader(2, 1, true)
+            .state(openraft::ServerState::Leader)
+            .log_entries([committed])
+            .committed(committed)
+            .membership_voters(vec![vec![1, 2, 3]])
+            .build(),
+        SnapshotBuilder::new(2).build(),
+        SnapshotBuilder::new(3).build(),
+    ];
+
+    tracing::info!(%committed, "A voter without a durable log cannot witness a different ID at the commit index");
+    {
+        for applied in [log_id(1, 1, 2), log_id(2, 2, 2)] {
+            snaps[1] = SnapshotBuilder::new(2).committed(applied).applied(applied).build();
+            let violations = check(&snaps);
+            assert_variant!(violations, InvariantViolation::CommittedNotOnQuorum {
+                leader: 1,
+                index: 2,
+                ..
+            });
+        }
+    }
+
+    tracing::info!(%committed, "An exact applied ID supplies the second quorum witness");
+    {
+        snaps[1] = SnapshotBuilder::new(2).committed(committed).applied(committed).build();
+        let violations = check(&snaps);
+        assert!(
+            !violations.iter().any(|v| matches!(v, InvariantViolation::CommittedNotOnQuorum { .. })),
+            "matching applied ID must count toward CommittedOnQuorum: {violations:?}"
+        );
+    }
+}
+
+#[test]
 fn committed_on_quorum_counts_snapshot_applied_prefix() {
     let compacted = log_id(3, 2, 10);
     let snaps = vec![
