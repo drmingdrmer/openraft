@@ -906,10 +906,54 @@ fn monotonic_commit_index_regression() {
     ];
     let r = checker.check(&tick2);
     assert_variant!(r.violations, InvariantViolation::CommitIndexRegressed {
-        previous: 5,
-        current: 3,
+        previous: Some(5),
+        current: Some(3),
         ..
     });
+}
+
+#[test]
+fn monotonic_commit_index_zero_can_only_disappear_after_crash() {
+    let mut checker = InvariantChecker::default();
+    let entry = log_id(1, 1, 0);
+    let uncommitted = [SnapshotBuilder::new(1).log_entries([entry]).build()];
+    let committed = [SnapshotBuilder::new(1).log_entries([entry]).committed(entry).build()];
+
+    tracing::info!(node = 1, index = 0, "Record the first commit as forward progress");
+    {
+        assert_no_violations!(checker.check(&uncommitted).violations);
+        assert_no_violations!(checker.check(&committed).violations);
+    }
+
+    tracing::info!(node = 1, index = 0, "Reject the missing commit without a crash");
+    {
+        let violations = checker.check(&uncommitted).violations;
+        let [
+            violation @ InvariantViolation::CommitIndexRegressed {
+                node: 1,
+                previous: Some(0),
+                current: None,
+            },
+        ] = violations.as_slice()
+        else {
+            panic!("expected only a lost commit: {violations:?}");
+        };
+        assert_eq!(
+            violation.to_string(),
+            "MonotonicCommitIndex: n1 committed Some(0) -> None"
+        );
+    }
+
+    tracing::info!(
+        node = 1,
+        index = 0,
+        "Allow a recorded crash to clear the commit baseline"
+    );
+    {
+        assert_no_violations!(checker.check(&committed).violations);
+        checker.on_node_crash(1);
+        assert_no_violations!(checker.check(&uncommitted).violations);
+    }
 }
 
 #[tokio::test]
@@ -1013,8 +1057,8 @@ fn crash_resets_only_the_affected_node() {
         [
             InvariantViolation::CommitIndexRegressed {
                 node: 2,
-                previous: 5,
-                current: 3,
+                previous: Some(5),
+                current: Some(3),
             },
         ] => {}
         _ => panic!("expected only node 2 to regress: {:?}", result.violations),
@@ -1046,8 +1090,8 @@ fn durable_history_is_still_checked_after_crash() {
         [
             InvariantViolation::AppliedIndexRegressed {
                 node: 1,
-                previous: 3,
-                current: 2,
+                previous: Some(3),
+                current: Some(2),
             },
             InvariantViolation::VoteRegressed {
                 node: 1,
@@ -1074,10 +1118,43 @@ fn monotonic_applied_index_regression() {
     let tick2 = vec![SnapshotBuilder::new(1).applied(log_id(1, 1, 4)).build()];
     let r = checker.check(&tick2);
     assert_variant!(r.violations, InvariantViolation::AppliedIndexRegressed {
-        previous: 7,
-        current: 4,
+        previous: Some(7),
+        current: Some(4),
         ..
     });
+}
+
+#[test]
+fn monotonic_applied_index_zero_cannot_disappear_after_crash() {
+    let mut checker = InvariantChecker::default();
+    let entry = log_id(1, 1, 0);
+
+    tracing::info!(node = 1, index = 0, "Record the first applied entry");
+    {
+        let before = [SnapshotBuilder::new(1).log_entries([entry]).committed(entry).applied(entry).build()];
+        assert_no_violations!(checker.check(&before).violations);
+    }
+
+    tracing::info!(node = 1, index = 0, "Reject the loss of applied progress after a crash");
+    {
+        checker.on_node_crash(1);
+        let after = [SnapshotBuilder::new(1).log_entries([entry]).committed(entry).build()];
+        let violations = checker.check(&after).violations;
+        let [
+            violation @ InvariantViolation::AppliedIndexRegressed {
+                node: 1,
+                previous: Some(0),
+                current: None,
+            },
+        ] = violations.as_slice()
+        else {
+            panic!("expected only a lost applied entry: {violations:?}");
+        };
+        assert_eq!(
+            violation.to_string(),
+            "MonotonicAppliedIndex: n1 applied Some(0) -> None"
+        );
+    }
 }
 
 #[test]
