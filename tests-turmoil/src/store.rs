@@ -525,9 +525,26 @@ impl RaftStateMachine<TypeConfig> for Arc<StateMachine> {
     async fn install_snapshot(&mut self, meta: &SnapshotMeta, snapshot: SnapshotData) -> Result<(), io::Error> {
         let new_data: StateMachineData =
             serde_json::from_slice(snapshot.get_ref()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if new_data.last_applied != meta.last_log_id {
+            let message = format!(
+                "snapshot data is applied through {:?}, but its metadata states {:?}",
+                new_data.last_applied, meta.last_log_id
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        }
+        if new_data.last_membership != meta.last_membership {
+            let message = format!(
+                "snapshot data stores membership {}, but its metadata states {}",
+                new_data.last_membership, meta.last_membership
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        }
 
-        *self.data.lock().unwrap() = new_data;
-        *self.snapshot.lock().unwrap() = Some((meta.clone(), snapshot.into_inner()));
+        // Match build_snapshot's lock order and hold both locks across publication.
+        let mut data = self.data.lock().unwrap();
+        let mut current_snapshot = self.snapshot.lock().unwrap();
+        *data = new_data;
+        *current_snapshot = Some((meta.clone(), snapshot.into_inner()));
 
         Ok(())
     }

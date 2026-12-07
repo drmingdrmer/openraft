@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,10 +6,13 @@ use openraft::EntryPayload;
 use openraft::storage::IOFlushed;
 use openraft::storage::RaftLogReader;
 use openraft::storage::RaftLogStorage;
+use openraft::storage::RaftSnapshotBuilder;
+use openraft::storage::RaftStateMachine;
 use openraft::type_config::TypeConfigExt;
 use openraft::vote::RaftLeaderId;
 
 use super::LogStore;
+use super::StateMachine;
 use crate::storage_model::StorageModel;
 use crate::typ::*;
 
@@ -159,6 +163,65 @@ async fn baseline_model_writes_through() {
 
     store.crash(true);
     assert_eq!(last_index(&mut store).await, Some(1));
+}
+
+#[tokio::test]
+async fn install_snapshot_checks_metadata_before_replacing_state() {
+    let model = StorageModel::baseline();
+    let mut source = Arc::new(StateMachine::new(&model, 0));
+    let mut target = Arc::new(StateMachine::new(&model, 0));
+    let previous_data = target.get_data();
+    let previous_snapshot = target.build_snapshot().await.unwrap();
+
+    tracing::info!(index = 2, "Build a snapshot containing membership and a client write");
+    let incoming = {
+        let entries = [
+            Entry {
+                log_id: log_id(1),
+                payload: EntryPayload::Membership(majority_membership(vec![[1].into()], vec![])),
+            },
+            Entry {
+                log_id: log_id(2),
+                payload: EntryPayload::Normal(Request {
+                    client_id: "client".into(),
+                    serial: 1,
+                    key: "key".into(),
+                    value: "value".into(),
+                }),
+            },
+        ];
+        source.apply(futures::stream::iter(entries.map(|entry| Ok((entry, None))))).await.unwrap();
+        source.build_snapshot().await.unwrap()
+    };
+
+    tracing::info!(meta = ?incoming.meta, "Reject each metadata mismatch without replacing the selected state");
+    {
+        let wrong_log_id = SnapshotMeta {
+            last_log_id: Some(log_id(3)),
+            ..incoming.meta.clone()
+        };
+        let wrong_membership = SnapshotMeta {
+            last_membership: StoredMembership::new(Some(log_id(1)), majority_membership(vec![[2].into()], vec![])),
+            ..incoming.meta.clone()
+        };
+        for meta in [wrong_log_id, wrong_membership] {
+            let err = target.install_snapshot(&meta, incoming.snapshot.clone()).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "metadata: {meta:?}");
+            assert_eq!(target.get_data(), previous_data);
+            let saved = target.get_current_snapshot().await.unwrap().unwrap();
+            assert_eq!(saved.meta, previous_snapshot.meta);
+            assert_eq!(saved.snapshot.into_inner(), *previous_snapshot.snapshot.get_ref());
+        }
+    }
+
+    tracing::info!(meta = ?incoming.meta, "Install and read back the unmodified snapshot");
+    {
+        target.install_snapshot(&incoming.meta, incoming.snapshot.clone()).await.unwrap();
+        assert_eq!(target.get_data(), source.get_data());
+        let saved = target.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(saved.meta, incoming.meta);
+        assert_eq!(saved.snapshot.into_inner(), incoming.snapshot.into_inner());
+    }
 }
 
 #[test]
