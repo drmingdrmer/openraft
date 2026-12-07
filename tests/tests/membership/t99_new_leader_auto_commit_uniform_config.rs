@@ -23,7 +23,7 @@ use crate::fixtures::ut_harness;
 /// membership changing
 #[tracing::instrument]
 #[test_harness::test(harness = ut_harness)]
-async fn new_leader_auto_commit_uniform_config() -> Result<()> {
+async fn restart_with_joint_membership() -> Result<()> {
     let config = Arc::new(
         Config {
             enable_heartbeat: false,
