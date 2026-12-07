@@ -78,7 +78,7 @@ impl RaftService for SnapshotReceiver {
             last_log_id: meta.last_log_id.map(Into::into),
             last_membership: StoredMembership::new(
                 meta.last_membership_log_id.map(Into::into),
-                meta.last_membership.unwrap().into(),
+                Membership::try_from(meta.last_membership.unwrap()).unwrap(),
             ),
         };
 
