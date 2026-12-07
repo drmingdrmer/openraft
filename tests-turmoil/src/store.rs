@@ -236,6 +236,12 @@ impl LogStore {
     /// `waiter` is notified after its callback delay.
     fn submit(self: &Arc<Self>, write: LogWrite, waiter: FlushWaiter) {
         let mut inner = self.inner.lock().unwrap();
+        if let LogWrite::Append(entries) = &write {
+            let mut history = self.entry_history.lock().unwrap();
+            for entry in entries {
+                history.record(self.node_id, entry);
+            }
+        }
         inner.live.apply(&write);
 
         if !self.model.async_flush {
@@ -367,14 +373,7 @@ impl RaftLogStorage<TypeConfig> for Arc<LogStore> {
     /// Returns once the entries are readable; the callback reports persistence.
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<TypeConfig>) -> Result<(), io::Error>
     where I: IntoIterator<Item = Entry> + OptionalSend {
-        let entries: Vec<_> = entries.into_iter().collect();
-        {
-            let mut history = self.entry_history.lock().unwrap();
-            for entry in &entries {
-                history.record(self.node_id, entry);
-            }
-        }
-        let write = LogWrite::Append(entries);
+        let write = LogWrite::Append(entries.into_iter().collect());
         self.submit(write, FlushWaiter::Append(callback));
         Ok(())
     }
