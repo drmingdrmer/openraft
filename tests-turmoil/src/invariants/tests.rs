@@ -370,6 +370,38 @@ fn log_matching_committed_divergence() {
 }
 
 #[test]
+fn log_matching_requires_both_nodes_to_commit_index_zero() {
+    let a = log_id(1, 1, 0);
+    let b = log_id(2, 2, 0);
+    let mut snaps = [
+        SnapshotBuilder::new(1).term(2).log_entries([a]).build(),
+        SnapshotBuilder::new(2).term(2).log_entries([b]).build(),
+    ];
+
+    tracing::info!(index = 0, "Allow different entries when neither node has committed");
+    {
+        assert_no_violations!(check(&snaps));
+    }
+
+    tracing::info!(
+        node = 1,
+        index = 0,
+        "One commit still leaves no shared committed prefix"
+    );
+    {
+        snaps[0].1.raft.local_committed = Some(a);
+        assert_no_violations!(check(&snaps));
+    }
+
+    tracing::info!(node = 2, index = 0, "Report divergence once both nodes have committed");
+    {
+        snaps[1].1.raft.local_committed = Some(b);
+        let violations = check(&snaps);
+        assert_variant!(violations, InvariantViolation::LogDivergence { index: 0, .. });
+    }
+}
+
+#[test]
 fn log_matching_checks_at_purged_boundary() {
     // Regression test for the bug this refactor fixes.
     //
