@@ -162,10 +162,8 @@ impl RaftService for RaftServiceImpl {
             debug!("Received snapshot metadata chunk: {:?}", meta);
 
             // Protobuf lets a message omit any field, but Raft needs these.
-            vote = meta.vote.ok_or_else(|| Status::invalid_argument("Missing `vote` in snapshot meta"))?;
-            if vote.leader_id.is_none() {
-                return Err(Status::invalid_argument("Missing `vote.leader_id` in snapshot meta"));
-            }
+            vote = pb::Vote::require_wire_vote(meta.vote, "snapshot meta")
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let last_membership = meta
                 .last_membership
                 .ok_or_else(|| Status::invalid_argument("Missing `last_membership` in snapshot meta"))?;

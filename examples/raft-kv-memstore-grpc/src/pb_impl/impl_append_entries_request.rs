@@ -17,10 +17,7 @@ impl TryFrom<pb::AppendEntriesRequest> for AppendEntriesRequest {
     type Error = AnyError;
 
     fn try_from(proto_req: pb::AppendEntriesRequest) -> Result<Self, Self::Error> {
-        let vote = proto_req.vote.ok_or_else(|| AnyError::error("Missing `vote` in AppendEntriesRequest"))?;
-        if vote.leader_id.is_none() {
-            return Err(AnyError::error("Missing `vote.leader_id` in AppendEntriesRequest"));
-        }
+        let vote = pb::Vote::require_wire_vote(proto_req.vote, "AppendEntriesRequest")?;
         for entry in &proto_req.entries {
             entry.check_payload().map_err(|e| AnyError::error(format!("{} in AppendEntriesRequest", e)))?;
             entry.try_membership().map_err(|e| {
