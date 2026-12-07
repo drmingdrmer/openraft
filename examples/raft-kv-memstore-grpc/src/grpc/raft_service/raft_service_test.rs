@@ -58,6 +58,59 @@ fn unary_conflict_reply_carries_hint() {
     });
 }
 
+/// Both election RPCs reject missing vote identities at their boundary.
+#[test]
+fn election_rejects_missing_vote_fields() {
+    TypeConfig::run(async {
+        let (raft, service) = {
+            tracing::info!(node = 1, "--- create a follower without ticking");
+            let config = Arc::new(Config {
+                enable_tick: false,
+                ..Config::default()
+            });
+            let state_machine = Arc::new(StateMachineStore::default());
+            let raft = Raft::new(1, config, Network { id: 1 }, LogStore::default(), state_machine).await.unwrap();
+            let service = RaftServiceImpl::new(raft.clone());
+            (raft, service)
+        };
+        let initial_vote = raft.metrics().borrow_watched().vote;
+        let complete = pb::VoteRequest {
+            vote: Some(pb::Vote::from_leader_id(pb::LeaderId::new(2, 2), false)),
+            last_log_id: None,
+            leadership_transfer_from: None,
+        };
+        let no_leader_id = pb::Vote::default();
+
+        for (field, request) in [
+            ("vote", pb::VoteRequest { vote: None, ..complete }),
+            ("vote.leader_id", pb::VoteRequest {
+                vote: Some(no_leader_id),
+                ..complete
+            }),
+            ("leadership_transfer_from.leader_id", pb::VoteRequest {
+                leadership_transfer_from: Some(no_leader_id),
+                ..complete
+            }),
+        ] {
+            tracing::info!(field, "--- reject the incomplete vote and pre-vote requests");
+            {
+                let vote = service.vote(Request::new(request)).await.unwrap_err();
+                let pre_vote = service.pre_vote(Request::new(request)).await.unwrap_err();
+                let expected = format!("Missing `{}` in VoteRequest", field);
+                for status in [vote, pre_vote] {
+                    assert_eq!(Code::InvalidArgument, status.code());
+                    assert_eq!(expected, status.message());
+                }
+            }
+        }
+
+        tracing::info!("--- the rejected requests leave the follower's vote unchanged");
+        {
+            assert_eq!(initial_vote, raft.metrics().borrow_watched().vote);
+        }
+    });
+}
+
 /// A request that node 1 fails to decode ends the response stream with the decode error, after
 /// the response to the request before it, so the leader cannot take the short stream for a
 /// complete one.

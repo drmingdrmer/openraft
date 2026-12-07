@@ -12,8 +12,6 @@ use tonic::Streaming;
 use tracing::debug;
 
 use crate::protobuf as pb;
-use crate::protobuf::VoteRequest;
-use crate::protobuf::VoteResponse;
 use crate::protobuf::raft_service_server::RaftService;
 use crate::store::check_snapshot_meta;
 use crate::typ::*;
@@ -66,12 +64,13 @@ impl RaftService for RaftServiceImpl {
     /// # Protocol Details
     /// This implements the RequestVote RPC from the Raft protocol.
     /// Nodes vote for candidates based on log completeness and term numbers.
-    async fn vote(&self, request: Request<VoteRequest>) -> Result<Response<VoteResponse>, Status> {
+    async fn vote(&self, request: Request<pb::VoteRequest>) -> Result<Response<pb::VoteResponse>, Status> {
         debug!("Processing vote request");
 
+        let req = VoteRequest::try_from(request.into_inner()).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let vote_resp = self
             .raft_node
-            .vote(request.into_inner().into())
+            .vote(req)
             .await
             .map_err(|e| Status::internal(format!("Vote operation failed: {}", e)))?;
 
@@ -82,12 +81,13 @@ impl RaftService for RaftServiceImpl {
     /// Handles pre-vote requests without changing the node's term or persisted vote.
     ///
     /// Returns whether this node would grant the proposed vote in a real election.
-    async fn pre_vote(&self, request: Request<VoteRequest>) -> Result<Response<VoteResponse>, Status> {
+    async fn pre_vote(&self, request: Request<pb::VoteRequest>) -> Result<Response<pb::VoteResponse>, Status> {
         debug!("Processing pre-vote request");
 
+        let req = VoteRequest::try_from(request.into_inner()).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let vote_resp = self
             .raft_node
-            .pre_vote(request.into_inner().into())
+            .pre_vote(req)
             .await
             .map_err(|e| Status::internal(format!("Pre-vote operation failed: {}", e)))?;
 
@@ -159,11 +159,10 @@ impl RaftService for RaftServiceImpl {
                 .into_meta()
                 .ok_or_else(|| Status::invalid_argument("First snapshot chunk must be metadata"))?;
 
-            debug!("Received snapshot metadata chunk: {:?}", meta);
-
             // Protobuf lets a message omit any field, but Raft needs these.
             vote = pb::Vote::require_wire_vote(meta.vote, "snapshot meta")
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            debug!("Received snapshot metadata chunk: {:?}", meta);
             let last_membership = meta
                 .last_membership
                 .ok_or_else(|| Status::invalid_argument("Missing `last_membership` in snapshot meta"))?;
